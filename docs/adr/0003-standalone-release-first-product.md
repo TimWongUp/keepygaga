@@ -3,6 +3,7 @@
 - Status: Accepted
 - Date: 2026-08-27
 - Amended: 2026-09-03 — GitHub Release is canonical; PyPI is inactive.
+- Amended: 2026-11-28 by ADR 0006 — no MCP server or Hooks; memory is delivered through a synced global-rules block.
 
 ## Context
 
