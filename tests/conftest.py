@@ -78,7 +78,7 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
             loaded.add(watcher.LABEL)
         elif command == "bootout":
             loaded.discard(watcher.LABEL)
-        code = 1 if command == "print" and watcher.LABEL not in loaded else 0
+        code = 113 if command == "print" and watcher.LABEL not in loaded else 0
         return subprocess.CompletedProcess(["launchctl", *arguments], code, "", "")
 
     monkeypatch.setattr(watcher, "_launchctl", fake_launchctl)

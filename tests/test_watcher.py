@@ -30,7 +30,7 @@ class FakeLaunchd:
             code = 5
         elif command == "bootstrap":
             code = 37 if self._visible() else 0
-            self.loaded = True
+            self.loaded = code == 0
         elif command == "bootout":
             self.loaded = False
             self._pending_unload = self.unload_lag
@@ -135,7 +135,7 @@ def test_reload_waits_until_bootout_has_finished(
     assert watcher.status(config, tmp_path / "other") == "current"
 
 
-def test_reload_that_never_unloads_times_out_and_restores(
+def test_reload_that_never_unloads_reports_an_unknown_state(
     launchd: FakeLaunchd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config, root = tmp_path / "config.toml", tmp_path / "memory"
@@ -144,10 +144,53 @@ def test_reload_that_never_unloads_times_out_and_restores(
     monkeypatch.setattr(watcher, "UNLOAD_TIMEOUT_SECONDS", 0)
     launchd.unload_lag = 10**6
 
-    with pytest.raises(HostSetupError, match="still loaded"):
+    with pytest.raises(HostSetupError, match="still loaded") as raised:
         watcher.install(config, tmp_path / "other")
 
+    assert "run keepygaga repair" in str(raised.value)
+    assert "restored" not in str(raised.value)
     assert watcher.plist_path().read_bytes() == previous
+
+
+def test_refused_bootout_keeps_the_old_service_without_waiting(
+    launchd: FakeLaunchd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config, root = tmp_path / "config.toml", tmp_path / "memory"
+    watcher.install(config, root)
+    monkeypatch.setattr(watcher, "_wait_unloaded", lambda: pytest.fail("waited"))
+    launchd.failing = ["bootout"]
+
+    with pytest.raises(HostSetupError, match="restored the previous"):
+        watcher.install(config, tmp_path / "other")
+
+    assert watcher.status(config, root) == "current"
+
+
+def test_unexpected_print_exit_is_not_treated_as_unloaded(
+    launchd: FakeLaunchd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*arguments: str) -> subprocess.CompletedProcess[str]:
+        code = 5 if arguments[0] == "print" else 0
+        return subprocess.CompletedProcess(["launchctl", *arguments], code, "", "")
+
+    monkeypatch.setattr(watcher, "_launchctl", broken)
+
+    with pytest.raises(HostSetupError, match="state is unknown"):
+        watcher.install(tmp_path / "config.toml", tmp_path)
+    assert not watcher.plist_path().exists()
+
+
+def test_symlinked_plist_is_refused_before_any_directory_is_made(
+    launchd: FakeLaunchd, tmp_path: Path
+) -> None:
+    agents = watcher.plist_path().parent
+    agents.mkdir(parents=True)
+    watcher.plist_path().symlink_to(tmp_path / "elsewhere.plist")
+
+    with pytest.raises(HostSetupError, match="symlink"):
+        watcher.install(tmp_path / "config.toml", tmp_path)
+
+    assert not watcher.log_path().parent.exists()
 
 
 def test_log_path_must_not_be_a_symlink(launchd: FakeLaunchd, tmp_path: Path) -> None:

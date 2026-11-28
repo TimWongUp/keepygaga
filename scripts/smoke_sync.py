@@ -20,7 +20,7 @@ sys.path.insert(0, str(ROOT))
 
 def _fake_launchctl(*arguments: str) -> subprocess.CompletedProcess[str]:
     # Nothing is ever loaded; bootstrap and bootout succeed without side effects.
-    code = 1 if arguments[0] == "print" else 0
+    code = 113 if arguments[0] == "print" else 0
     return subprocess.CompletedProcess(["launchctl", *arguments], code, "", "")
 
 

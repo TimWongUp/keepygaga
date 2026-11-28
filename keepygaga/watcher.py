@@ -28,7 +28,8 @@ from keepygaga.paths import DYNAMIC_DIRS
 LABEL = "io.github.timwongup.keepygaga.sync"
 FALLBACK_INTERVAL_SECONDS = 300
 # `launchctl bootout` can return before launchd has removed the service.
-UNLOAD_TIMEOUT_SECONDS = 10.0
+# Longer than launchd's default 20-second ExitTimeOut for the old job.
+UNLOAD_TIMEOUT_SECONDS = 30.0
 UNLOAD_POLL_SECONDS = 0.1
 
 
@@ -85,7 +86,13 @@ def _domain() -> str:
 
 
 def _loaded() -> bool:
-    return _launchctl("print", f"{_domain()}/{LABEL}").returncode == 0
+    result = _launchctl("print", f"{_domain()}/{LABEL}")
+    if result.returncode in (0, 113):  # 113: launchd has no such service
+        return result.returncode == 0
+    raise HostSetupError(
+        f"launchctl print failed with exit {result.returncode}; LaunchAgent state "
+        "is unknown"
+    )
 
 
 def _run(action: str, *arguments: str) -> None:
@@ -95,8 +102,8 @@ def _run(action: str, *arguments: str) -> None:
         raise HostSetupError(f"launchctl {action} failed: {detail}")
 
 
-def _unloaded() -> bool:
-    """Wait up to UNLOAD_TIMEOUT_SECONDS for launchd to drop the service."""
+def _wait_unloaded() -> bool:
+    """Wait once, up to UNLOAD_TIMEOUT_SECONDS, for launchd to drop the service."""
     deadline = time.monotonic() + UNLOAD_TIMEOUT_SECONDS
     while _loaded():
         if time.monotonic() >= deadline:
@@ -107,10 +114,13 @@ def _unloaded() -> bool:
 
 def _bootout() -> None:
     _run("bootout", f"{_domain()}/{LABEL}")
-    if not _unloaded():
+    if not _wait_unloaded():
         raise HostSetupError(
             f"LaunchAgent was still loaded {UNLOAD_TIMEOUT_SECONDS:g}s after bootout"
         )
+
+
+UNKNOWN = "LaunchAgent state is unknown; run keepygaga repair"
 
 
 def _prepare_log() -> list[Path]:
@@ -134,18 +144,54 @@ def _remove_dirs(created: list[Path]) -> None:
             continue
 
 
-def _restore(path: Path, previous: bytes | None, *, was_loaded: bool) -> str:
-    """Put the previous plist and service back after a failed reload."""
-    try:
-        if previous is None:
-            path.unlink(missing_ok=True)
-            return "removed the new plist"
+def _restore(path: Path, previous: bytes | None, *, service: str) -> str:
+    """Put the previous plist back and report the service only when it is confirmed.
+
+    `service` is "absent" (nothing was loaded), "kept" (bootout was refused, so the
+    old service still runs), "unloaded" (bootout finished), or "unknown".
+    """
+    if previous is None:
+        path.unlink(missing_ok=True)
+    else:
         atomic_write(path, previous, backup=False)
-        if was_loaded and _unloaded():
-            _run("bootstrap", _domain(), str(path))
-        return "restored the previous LaunchAgent"
-    except (HostSetupError, OSError) as exc:
-        return f"could not restore the previous LaunchAgent: {exc}"
+    if service == "unloaded" and previous is not None:
+        _run("bootstrap", _domain(), str(path))
+    confirmed = (service == "absent" and not _loaded()) or (
+        service in {"kept", "unloaded"} and previous is not None and _loaded()
+    )
+    if not confirmed:
+        raise HostSetupError(UNKNOWN)
+    return (
+        "removed the new plist"
+        if previous is None
+        else "restored the previous LaunchAgent"
+    )
+
+
+def _reload(path: Path, loaded: bool) -> str:
+    """bootout, wait once, then bootstrap; a failure carries the service state."""
+    if loaded:
+        try:
+            _run("bootout", f"{_domain()}/{LABEL}")
+        except HostSetupError as exc:
+            raise _ReloadError(str(exc), "kept") from exc
+        if not _wait_unloaded():
+            raise _ReloadError(
+                f"LaunchAgent was still loaded {UNLOAD_TIMEOUT_SECONDS:g}s after "
+                "bootout",
+                "unknown",
+            )
+    try:
+        _run("bootstrap", _domain(), str(path))
+    except HostSetupError as exc:
+        raise _ReloadError(str(exc), "unloaded" if loaded else "absent") from exc
+    return "applied"
+
+
+class _ReloadError(HostSetupError):
+    def __init__(self, message: str, service: str) -> None:
+        super().__init__(message)
+        self.service = service
 
 
 def install(config_path: Path, root: Path) -> dict[str, object]:
@@ -157,25 +203,38 @@ def install(config_path: Path, root: Path) -> dict[str, object]:
     except RuntimeError as exc:
         raise HostSetupError(str(exc)) from exc
     content = plist_bytes(config_path, root, launcher)
+    ensure_safe_parent(path)
+    ensure_regular_target(path)
     previous = path.read_bytes() if path.is_file() else None
-    plist_dirs = [parent for parent in path.parents if not parent.exists()]
-    created = _prepare_log() + plist_dirs
-    status, _backup = atomic_write(path, content, backup=False)
-    loaded = _loaded()
-    if status == "no_op" and loaded:
-        return json_result("no_op", path=str(path), label=LABEL, log=str(log_path()))
+    created = [parent for parent in path.parents if not parent.exists()]
     try:
-        if loaded:
-            _bootout()
-        _run("bootstrap", _domain(), str(path))
-    except HostSetupError as exc:
-        restored = _restore(path, previous, was_loaded=loaded)
+        created += _prepare_log()
+        status, _backup = atomic_write(path, content, backup=False)
+        loaded = _loaded()
+    except (HostSetupError, OSError):
         if previous is None:
+            path.unlink(missing_ok=True)
             _remove_dirs(created)
+        raise
+    result = json_result(status, path=str(path), label=LABEL, log=str(log_path()))
+    if status == "no_op" and loaded:
+        return result
+    try:
+        result["status"] = _reload(path, loaded)
+    except _ReloadError as exc:
+        try:
+            restored = _restore(path, previous, service=exc.service)
+        except (HostSetupError, OSError) as failure:
+            restored = (
+                str(failure) if UNKNOWN in str(failure) else f"{failure}; {UNKNOWN}"
+            )
+        finally:
+            if previous is None:
+                _remove_dirs(created)
         raise HostSetupError(
             f"LaunchAgent could not be loaded: {exc}; {restored}"
         ) from exc
-    return json_result("applied", path=str(path), label=LABEL, log=str(log_path()))
+    return result
 
 
 def uninstall() -> dict[str, object]:

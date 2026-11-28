@@ -185,6 +185,24 @@ def test_over_limit_without_previous_block_writes_contract_and_notice(
     assert sync.block_status(rules, rendering, root=memory_root) == "current"
 
 
+def test_written_notice_comes_from_the_managed_block_only(
+    memory_root: Path, tmp_path: Path
+) -> None:
+    write_page(
+        memory_root,
+        "preferences.md",
+        *(f"- [stated] Preference {n}." for n in range(60)),
+    )
+    full = sync.render_block(config_for(memory_root))
+    rendering = sync.render_block(config_for(memory_root, block_bytes=full.size - 50))
+    rules = tmp_path / "AGENTS.md"
+    rules.write_text(f"{sync.NOTICE_PREFIX} my own note\n", encoding="utf-8")
+
+    result = sync.write_rules(rules, rendering, root=memory_root, backup=False)
+
+    assert result["notice"] == sync.notice_text(rendering, kept=False)
+
+
 def test_nothing_is_written_when_even_the_contract_is_too_large(
     memory_root: Path, tmp_path: Path
 ) -> None:

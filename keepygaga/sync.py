@@ -181,8 +181,7 @@ def _has_memory(block: str) -> bool:
     return any(line in MEMORY_HEADINGS for line in block.split("\n"))
 
 
-def notice_in(content: bytes | str) -> str | None:
-    text = content.decode("utf-8") if isinstance(content, bytes) else content
+def notice_in(text: str) -> str | None:
     return next(
         (line for line in text.split("\n") if line.startswith(NOTICE_PREFIX)), None
     )
@@ -254,7 +253,8 @@ def write_rules(
     status, backup_path = atomic_write(
         path, content, expected_original=original, backup=backup
     )
-    notice = notice_in(content) if rendering.overflow else None
+    written = parse_managed_block(content.decode("utf-8"), source=str(path))
+    notice = notice_in(written.text) if rendering.overflow and written else None
     return json_result(
         status,
         path=str(path),
