@@ -173,30 +173,24 @@ def test_json_host_rejects_corrupt_rules_before_any_write(
     assert mcp.read_bytes() == original
 
 
-@pytest.mark.parametrize("uninstall", [False, True])
-def test_json_host_refuses_symlinked_rules_before_any_write(
-    home: Path, memory_root: Path, config_file: Path, tmp_path: Path, uninstall: bool
+def test_json_host_follows_symlinked_rules_without_replacing_the_link(
+    home: Path, memory_root: Path, config_file: Path, tmp_path: Path
 ) -> None:
-    mcp = home / ".claude.json"
-    _write_json(mcp, {"mcpServers": {"keepygaga": {}}})
-    original = mcp.read_bytes()
     elsewhere = tmp_path / "elsewhere.md"
-    elsewhere.write_text("theirs\n", encoding="utf-8")
+    elsewhere.write_text("# Mine\n", encoding="utf-8")
     rules = home / ".claude" / "CLAUDE.md"
     rules.parent.mkdir()
     rules.symlink_to(elsewhere)
     config = config_for(memory_root)
-    action = (
-        host_adapters.uninstall_claude_code_host
-        if uninstall
-        else host_adapters.setup_claude_code_host
-    )
 
-    with pytest.raises(HostSetupError, match="symlink"):
-        action(config_file, config)
+    host_adapters.setup_claude_code_host(config_file, config)
+    written = elsewhere.read_text(encoding="utf-8")
+    host_adapters.uninstall_claude_code_host(config_file, config)
 
-    assert mcp.read_bytes() == original
-    assert elsewhere.read_text(encoding="utf-8") == "theirs\n"
+    assert rules.is_symlink()
+    assert written.startswith("# Mine\n") and "## Agent Contract" in written
+    assert "Agent Contract" not in elsewhere.read_text(encoding="utf-8")
+    assert elsewhere.read_text(encoding="utf-8").startswith("# Mine\n")
 
 
 def test_json_host_refuses_a_linked_config_subdirectory_before_any_write(
@@ -217,19 +211,21 @@ def test_json_host_refuses_a_linked_config_subdirectory_before_any_write(
     assert _json(elsewhere / "mcp_config.json") == {"mcpServers": {"keepygaga": {}}}
 
 
-def test_grok_refuses_symlinked_rules_candidate(
+def test_grok_follows_symlinked_rules_candidate(
     home: Path, memory_root: Path, config_file: Path, tmp_path: Path
 ) -> None:
     grok = home / ".grok"
     grok.mkdir()
     elsewhere = tmp_path / "elsewhere.md"
-    elsewhere.write_text("theirs\n", encoding="utf-8")
-    (grok / "AGENTS.md").symlink_to(elsewhere)
+    elsewhere.write_text("# Mine\n", encoding="utf-8")
+    link = grok / "AGENTS.md"
+    link.symlink_to(elsewhere)
 
-    with pytest.raises(HostSetupError, match="symlink"):
-        host_adapters.setup_grok_host(config_file, config_for(memory_root))
+    host_adapters.setup_grok_host(config_file, config_for(memory_root))
 
-    assert elsewhere.read_text(encoding="utf-8") == "theirs\n"
+    assert link.is_symlink()
+    text = elsewhere.read_text(encoding="utf-8")
+    assert text.startswith("# Mine\n") and "## Agent Contract" in text
 
 
 def test_grok_mention_outside_mcp_servers_is_not_a_registration(home: Path) -> None:

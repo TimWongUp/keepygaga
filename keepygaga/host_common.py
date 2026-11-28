@@ -263,17 +263,53 @@ def remove_managed_contract(
     return existing
 
 
+def _is_junction(path: Path) -> bool:
+    is_junction = getattr(path, "is_junction", None)
+    return bool(callable(is_junction) and is_junction())
+
+
 def ensure_regular_target(path: Path) -> None:
     try:
         if path.is_symlink():
             raise HostSetupError(f"refusing symlink target: {path}")
-        is_junction = getattr(path, "is_junction", None)
-        if callable(is_junction) and is_junction():
+        if _is_junction(path):
             raise HostSetupError(f"refusing junction target: {path}")
         if path.exists() and not path.is_file():
             raise HostSetupError(f"target is not a regular file: {path}")
     except OSError as exc:
         raise HostSetupError(f"target could not be inspected: {path}") from exc
+
+
+def resolve_rules_path(path: Path) -> Path:
+    """Return the regular file a global-rules read or replacement must use.
+
+    People symlink ``CLAUDE.md``, ``AGENTS.md``, ``SOUL.md``, and
+    ``CODEBUDDY.md`` so several config directories share one file. Follow that
+    link once with ``realpath`` and leave the symlink itself in place. Config
+    files keep calling ``ensure_regular_target`` and still refuse links.
+    A dangling link, or a link to a directory or special file, is refused.
+    A missing path that is not a link is allowed when its parent is a real
+    directory.
+    """
+    ensure_safe_parent(path)
+    try:
+        if _is_junction(path):
+            raise HostSetupError(f"refusing junction target: {path}")
+        if path.is_symlink():
+            resolved = Path(os.path.realpath(path))
+            if not resolved.exists():
+                raise HostSetupError(f"refusing dangling symlink: {path}")
+            if resolved.is_dir():
+                raise HostSetupError(f"refusing directory target: {path}")
+            ensure_safe_parent(resolved)
+            ensure_regular_target(resolved)
+            return resolved
+        if not path.exists() and not path.parent.is_dir():
+            raise HostSetupError(f"rules parent is not a directory: {path.parent}")
+        ensure_regular_target(path)
+    except OSError as exc:
+        raise HostSetupError(f"target could not be inspected: {path}") from exc
+    return path
 
 
 def ensure_safe_parent(path: Path) -> None:

@@ -38,6 +38,7 @@ from keepygaga.host_common import (
     parse_managed_block,
     read_utf8,
     remove_managed_contract,
+    resolve_rules_path,
     run_captured,
     unique_json_object,
     validate_host_source,
@@ -333,17 +334,16 @@ def _settings_plan(
 
 
 def _check_rules_target(path: Path) -> None:
-    # The same link checks atomic_write applies, run before anything is written.
-    ensure_safe_parent(path)
-    ensure_regular_target(path)
+    # The same resolution atomic replacement uses, run before anything is written.
+    resolve_rules_path(path)
 
 
 def _rules_removal(path: Path) -> dict[str, object]:
-    _check_rules_target(path)
-    if not path.exists():
+    target = resolve_rules_path(path)
+    if not target.exists():
         return _absent(path, "global rules file")
     try:
-        original = path.read_bytes()
+        original = target.read_bytes()
         existing = original.decode("utf-8")
     except (OSError, UnicodeError) as exc:
         raise HostSetupError(f"global rules could not be read: {path}") from exc
@@ -351,7 +351,7 @@ def _rules_removal(path: Path) -> dict[str, object]:
         existing, source=str(path), legacy=load_legacy_contract()
     )
     status, backup = atomic_write(
-        path, removed.encode("utf-8"), expected_original=original
+        target, removed.encode("utf-8"), expected_original=original
     )
     return json_result(status, path=str(path), backup=backup)
 
@@ -422,10 +422,10 @@ class Target:
 def _rules_step(path: Path, target: Target | None) -> Callable[[], dict[str, object]]:
     """Validate the rules file now so a corrupt block fails before any write."""
     if target is None:
-        _check_rules_target(path)
-        if path.exists():
+        resolved = resolve_rules_path(path)
+        if resolved.exists():
             remove_managed_contract(
-                read_utf8(path), source=str(path), legacy=load_legacy_contract()
+                read_utf8(resolved), source=str(path), legacy=load_legacy_contract()
             )
         return lambda: _rules_removal(path)
     planned_rules(path, target.rendering, root=target.root)

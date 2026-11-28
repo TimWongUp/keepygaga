@@ -85,17 +85,45 @@ def test_unicode_line_breaks_cannot_split_block_lines(memory_root: Path) -> None
     assert "- topics/tea.md\n" in block
 
 
-def test_symlinked_rules_file_is_a_conflict(memory_root: Path, tmp_path: Path) -> None:
+def test_symlinked_rules_file_is_written_at_its_real_target(
+    memory_root: Path, tmp_path: Path
+) -> None:
     target = tmp_path / "elsewhere.md"
-    target.write_text("theirs\n", encoding="utf-8")
+    target.write_text("# Mine\n", encoding="utf-8")
     rules = tmp_path / "AGENTS.md"
     rules.symlink_to(target)
     rendering = sync.render_block(config_for(memory_root))
 
-    assert sync.block_status(rules, rendering, root=memory_root) == "conflict"
-    with pytest.raises(HostSetupError):
-        sync.write_rules(rules, rendering, root=memory_root, backup=False)
-    assert target.read_text(encoding="utf-8") == "theirs\n"
+    written = sync.write_rules(rules, rendering, root=memory_root, backup=False)
+
+    assert written["status"] == "applied"
+    assert rules.is_symlink()
+    assert target.is_file() and not target.is_symlink()
+    text = target.read_text(encoding="utf-8")
+    assert text.startswith("# Mine\n") and "## Agent Contract" in text
+    assert sync.block_status(rules, rendering, root=memory_root) == "current"
+
+
+def test_dangling_or_directory_rules_symlink_is_refused(
+    memory_root: Path, tmp_path: Path
+) -> None:
+    rendering = sync.render_block(config_for(memory_root))
+    dangling = tmp_path / "dangling.md"
+    dangling.symlink_to(tmp_path / "missing.md")
+    directory = tmp_path / "linked-dir.md"
+    target_dir = tmp_path / "rules-dir"
+    target_dir.mkdir()
+    directory.symlink_to(target_dir, target_is_directory=True)
+
+    with pytest.raises(HostSetupError, match="dangling symlink"):
+        sync.write_rules(dangling, rendering, root=memory_root, backup=False)
+    with pytest.raises(HostSetupError, match="directory target"):
+        sync.write_rules(directory, rendering, root=memory_root, backup=False)
+
+    assert dangling.is_symlink() and not (tmp_path / "missing.md").exists()
+    assert directory.is_symlink() and target_dir.is_dir()
+    assert sync.block_status(dangling, rendering, root=memory_root) == "conflict"
+    assert sync.block_status(directory, rendering, root=memory_root) == "conflict"
 
 
 def test_index_drops_aliases_then_descriptions_to_fit(memory_root: Path) -> None:

@@ -946,37 +946,3 @@ def test_repeated_install_is_no_op_and_keeps_one_watcher(tmp_path: Path) -> None
         plist = watcher.plist_path().read_bytes()
         assert str(memory_root.resolve() / "topics").encode() in plist
         assert b"<integer>300</integer>" in plist
-
-
-def test_repair_records_a_missing_rules_path(home: Path, tmp_path: Path) -> None:
-    config_path = tmp_path / "config.toml"
-    installer.install(config_path, tmp_path / "memory", ["hermes"])
-    state_path = installer.state_path(config_path)
-    state = json.loads(state_path.read_text(encoding="utf-8"))
-    del state["hosts"]["hermes"]["rules_path"]
-    state_path.write_text(json.dumps(state), encoding="utf-8")
-
-    installer.repair(config_path)
-
-    restored = installer._load_state(config_path)
-    assert restored["hosts"]["hermes"]["rules_path"] == str(
-        home / ".hermes" / "SOUL.md"
-    )
-
-
-def test_install_keeps_an_existing_rules_path(
-    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    config_path = tmp_path / "config.toml"
-    memory = tmp_path / "memory"
-    installer.install(config_path, memory, ["claude-code"])
-    real = str(home / ".claude" / "CLAUDE.md")
-    other = home / "other-claude"
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(other))
-
-    installer.install(config_path, memory, ["claude-code"])
-
-    assert (
-        installer._load_state(config_path)["hosts"]["claude-code"]["rules_path"] == real
-    )
-    assert (other / "CLAUDE.md").is_file()

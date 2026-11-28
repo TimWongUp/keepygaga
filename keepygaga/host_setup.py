@@ -30,12 +30,12 @@ from keepygaga.host_common import (
     captured_output,
     captured_streams,
     ensure_regular_target,
-    ensure_safe_parent,
     exclusive_backup,
     json_result,
     load_legacy_contract,
     parse_managed_block,
     remove_managed_contract,
+    resolve_rules_path,
     run_captured,
     unique_json_object,
     validate_host_source,
@@ -50,12 +50,11 @@ READ_ONLY = "read-only"
 
 def _read_codex_rules_candidate(path: Path) -> tuple[bytes | None, str]:
     """Read a Codex rules candidate without changing its original bytes."""
-    ensure_safe_parent(path)
-    ensure_regular_target(path)
-    if not path.exists():
+    target = resolve_rules_path(path)
+    if not target.exists():
         return None, ""
     try:
-        original = path.read_bytes()
+        original = target.read_bytes()
         return original, original.decode("utf-8")
     except (OSError, UnicodeError) as exc:
         raise HostSetupError(f"could not read UTF-8 file: {path}") from exc

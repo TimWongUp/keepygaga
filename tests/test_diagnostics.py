@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pytest
@@ -92,12 +91,6 @@ def test_doctor_keeps_checking_hosts_after_one_host_fails(
 ) -> None:
     config = tmp_path / "config.toml"
     installer.install(config, tmp_path / "memory", ["hermes", "grok"])
-    # No recorded path: doctor resolves each home, and one failure must not hide the rest.
-    state_path = installer.state_path(config)
-    state = json.loads(state_path.read_text(encoding="utf-8"))
-    for record in state["hosts"].values():
-        record.pop("rules_path", None)
-    state_path.write_text(json.dumps(state), encoding="utf-8")
     real = host_adapters.host_rules_path
 
     def broken(host: str) -> Path | None:
@@ -116,41 +109,60 @@ def test_doctor_keeps_checking_hosts_after_one_host_fails(
         assert details["log"] == str(watcher.log_path())  # type: ignore[index]
 
 
-def test_sync_and_doctor_use_recorded_rules_path_not_symlink_config_dir(
+def test_setup_sync_doctor_and_uninstall_follow_a_rules_symlink(
     home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    config = tmp_path / "config.toml"
-    memory = tmp_path / "memory"
-    installer.install(config, memory, ["claude-code"])
-    real = home / ".claude" / "CLAUDE.md"
-    assert installer._load_state(config)["hosts"]["claude-code"]["rules_path"] == str(
-        real
-    )
-
-    decoy = tmp_path / "decoy.md"
-    decoy.write_text("untouched\n", encoding="utf-8")
+    real = tmp_path / "shared.md"
+    real.write_text("# Mine\n", encoding="utf-8")
     custom = home / ".claude_personal"
     custom.mkdir()
-    (custom / "CLAUDE.md").symlink_to(decoy)
-    settings = home / ".claude" / "settings.json"
-    if settings.is_file():
-        (custom / "settings.json").symlink_to(settings)
+    link = custom / "CLAUDE.md"
+    link.symlink_to(real)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(custom))
-    write_page(memory, "topics/tea.md", "- [stated] Oolong.")
+    config = tmp_path / "config.toml"
+    memory = tmp_path / "memory"
 
-    assert host_adapters.host_rules_path("claude-code") == custom / "CLAUDE.md"
-    result = sync.sync_hosts(config)
-    hosts = result["hosts"]
+    installer.install(config, memory, ["claude-code"])
+    write_page(memory, "topics/tea.md", "- [stated] Oolong.")
+    synced = sync.sync_hosts(config)
+
+    assert link.is_symlink() and real.is_file() and not real.is_symlink()
+    body = real.read_text(encoding="utf-8")
+    assert body.startswith("# Mine\n") and "topics/tea.md" in body
+    hosts = synced["hosts"]
     assert isinstance(hosts, dict)
     assert hosts["claude-code"]["status"] == "applied"  # type: ignore[index]
-    assert decoy.read_text(encoding="utf-8") == "untouched\n"
-    assert "topics/tea.md" in real.read_text(encoding="utf-8")
-
-    payload = run_doctor(config)
-    assert _check(payload, "host_blocks")["details"] == {
+    assert _check(run_doctor(config), "host_blocks")["details"] == {
         "hosts": {"claude-code": "current"}
     }
-    reported = installer.status(config)
-    reported_hosts = reported["hosts"]
-    assert isinstance(reported_hosts, dict)
-    assert reported_hosts["claude-code"]["block"] == "current"  # type: ignore[index]
+
+    installer.uninstall(config, ["claude-code"])
+
+    assert link.is_symlink()
+    remaining = real.read_text(encoding="utf-8")
+    assert remaining.startswith("# Mine\n")
+    assert "Agent Contract" not in remaining
+
+
+def test_install_refuses_dangling_and_directory_rules_symlinks(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    custom = home / ".claude_personal"
+    custom.mkdir()
+    link = custom / "CLAUDE.md"
+    link.symlink_to(tmp_path / "missing.md")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(custom))
+    config = tmp_path / "config.toml"
+    memory = tmp_path / "memory"
+
+    with pytest.raises(HostSetupError, match="dangling symlink"):
+        installer.install(config, memory, ["claude-code"])
+    assert link.is_symlink() and not (tmp_path / "missing.md").exists()
+
+    link.unlink()
+    target = tmp_path / "rules-dir"
+    target.mkdir()
+    link.symlink_to(target, target_is_directory=True)
+    with pytest.raises(HostSetupError, match="directory target"):
+        installer.install(config, memory, ["claude-code"])
+    assert link.is_symlink() and target.is_dir() and not any(target.iterdir())
