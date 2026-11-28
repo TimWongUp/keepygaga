@@ -28,7 +28,7 @@ LEGACY_FRONTMATTER_FIELDS = ("name", "sources")
 PROFILE_CHAR_LIMIT = 300
 DEFAULT_DESCRIPTIONS = {
     "profile.md": "用户明确陈述的稳定身份简介。",
-    "preferences.md": "用户希望所有接入 Agent 跨任务长期遵循的偏好。",
+    "preferences.md": "用户的称呼、语言、语气与回复格式偏好；所有任务默认应用",
 }
 
 Severity = Literal["error", "legacy", "warning"]

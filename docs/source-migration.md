@@ -17,31 +17,33 @@ For every in-scope host:
 
 This step is complete when every possible injection source for the selected Memory Root is either known or explicitly blocks the affected candidate.
 
-## Confirm one owner
+## Confirm placement
 
 Extract only durable candidates:
 
 - Profile: identity, background, profession, location, and long-lived roles expected to remain useful in three months.
-- Preference: response, workflow, formatting, toolchain, and retrieval preferences intended for every connected Agent.
+- Preference: how to address the user, language, tone, and reply format intended for every connected Agent.
+- Working method: Git and delivery, tests, review, release, how to write skills, boundaries, and output standards.
 
 Exclude generic safety rules, host protocols, tool routing, project instructions, current task state, secrets, complete sensitive identifiers, the Keepygaga managed block, conversation history, and host-native memory.
 
-For each remaining meaning, ask the user to confirm that it is true and current, then choose exactly one owner:
+For each remaining meaning, ask the user to confirm that it is true and current, then place it:
 
-1. `profile.md` or `preferences.md` when the meaning should follow the user across Agents.
-2. One named host's exact effective global-rules path when it should constrain only that Agent.
+1. `profile.md` or `preferences.md` when the meaning is identity or a personal preference and should follow the user across Agents.
+2. One named host's exact effective global-rules path when the meaning should constrain only that Agent.
+3. Every connected host's global-rules file when the meaning is a working method, boundary, or output standard. That shared part stays in sync across hosts, so the same wording may exist once in each host. Do not also copy it into `preferences.md`.
 
-Prose style, code style, formatting, and toolchain do not decide scope. Ask when the user's statement does not establish whether a requirement is cross-Agent or host-specific. Project instructions remain in the project Authority and never become a third owner.
+Ask when a statement establishes neither a personal preference nor a working method. Project instructions remain in the project Authority.
 
 Show one concise plan before mutation:
 
-| Meaning | Current sources | Confirmed? | Unique owner | Exact changes |
+| Meaning | Current sources | Confirmed? | Owner | Exact changes |
 | --- | --- | --- | --- | --- |
-| Candidate treated as data | Every matching Home Page and host/path | Yes or no | One Home Page or one exact host/path | Add, update, exact removal, or unchanged |
+| Candidate treated as data | Every matching Home Page and host/path | Yes or no | One Home Page, one host path, or every host's rules file for a shared working method | Add, update, exact removal, or unchanged |
 
 Identify every removal by host, absolute path, and exact byte range or unique surrounding anchors in the captured digest. Ambiguous repeated text, Unicode-confusable variants, mixed paragraphs, and normalization-sensitive matches require user-led editing.
 
-This step is complete when each candidate has confirmed content, one owner, and current authorization for every exact write or removal.
+This step is complete when each candidate has confirmed content and current authorization for every exact write or removal. A cross-host working method keeps one synonymous copy in each host's global rules. The same meaning is not repeated between rules and preferences, or twice inside one host.
 
 ## Apply isolated migration units
 
@@ -52,12 +54,12 @@ Process one meaning per unit unless several independent new Facts share one Home
 3. Stop other writers. Create a persistent same-directory backup for each affected rules file, with permissions no broader than the original, and verify its digest.
 4. Stage the complete desired result and preserve unrelated bytes plus the full Keepygaga managed block.
 
-For a Keepygaga-owned meaning, remove every approved global-rules occurrence first, verify absence, then add or replace the Home Page line with a native file edit. For a global-rules-owned meaning, leave the named owner untouched, remove only approved sibling occurrences, and delete a matching Home Page Fact only after explicit current-turn user authorization. Run `keepygaga sync` after the unit.
+For a Keepygaga-owned meaning, remove every approved global-rules occurrence first, verify absence, then add or replace the Home Page line with a native file edit. For a meaning owned by one host, leave that host untouched and remove approved copies in other hosts. For a shared working method, keep or write one copy in each host's global rules and do not delete those copies as duplicates. Delete a matching Home Page Fact only after explicit current-turn user authorization. Run `keepygaga sync` after the unit.
 
 Global-rules writes require a format-aware atomic compare-and-swap against the approved bytes. Keepygaga's checked host-file replacement is not an indivisible filesystem compare-and-swap. When no stronger operation exists, have the user make the exact edits while other writers are stopped, verify them, and only then mutate a Home Page.
 
 After a timeout, disconnect, failed Home Page mutation, or ambiguous write, re-read every affected source before deciding what committed. Keep backups as recovery evidence; never restore them over changed live data without a new exact user-approved recovery plan. Report `partial_commit` and stop before the next unit.
 
-After each unit and at the end, require exactly one semantic occurrence across the selected Home Page and every in-scope effective global-rules entry. Preserve unrelated rules and Facts. Remove task-created backups only after final verification succeeds.
+After each unit and at the end, a Profile or Preference meaning occurs once: on its Home Page or in one host's rules, not in both, and not twice inside one file. A shared working method occurs once inside each host's global rules and not on a Home Page; the same wording in other hosts is the synced shared part. Preserve unrelated rules and Facts. Remove task-created backups only after final verification succeeds.
 
-Migration is complete when every approved meaning has exactly one verified owner and no conflict, duplicate injection, or partial commit remains.
+Migration is complete when every approved meaning is in its verified place and no conflict or partial commit remains.

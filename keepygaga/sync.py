@@ -16,13 +16,12 @@ from keepygaga.host_common import (
     VERSION_PREFIX,
     HostSetupError,
     atomic_write,
-    ensure_regular_target,
-    ensure_safe_parent,
     json_result,
     load_agent_contract,
     load_legacy_contract,
     merge_managed_contract,
     parse_managed_block,
+    resolve_rules_path,
 )
 from keepygaga.pages import LINE_BREAKS, MemorySnapshot, Page, load_memory
 from keepygaga.paths import DYNAMIC_DIRS
@@ -210,21 +209,20 @@ def desired_block(
     return None
 
 
-def _read_rules(path: Path) -> tuple[bytes | None, str]:
-    # Same link checks as atomic_write, so a symlinked file fails before any write.
-    ensure_safe_parent(path)
-    ensure_regular_target(path)
+def _read_rules(path: Path) -> tuple[Path, bytes | None, str]:
+    target = resolve_rules_path(path)
     try:
-        original = path.read_bytes() if path.exists() else None
-        return original, original.decode("utf-8") if original is not None else ""
+        original = target.read_bytes() if target.exists() else None
+        text = original.decode("utf-8") if original is not None else ""
     except (OSError, UnicodeError) as exc:
         raise HostSetupError(f"global rules could not be read: {path}") from exc
+    return target, original, text
 
 
 def planned_rules(
     path: Path, rendering: Rendering, *, root: Path
-) -> tuple[bytes | None, bytes]:
-    original, existing = _read_rules(path)
+) -> tuple[Path, bytes | None, bytes]:
+    target, original, existing = _read_rules(path)
     current = parse_managed_block(existing, source=str(path))
     block = desired_block(
         rendering, current.text.replace("\r\n", "\n") if current else None, root=root
@@ -236,7 +234,7 @@ def planned_rules(
     merged = merge_managed_contract(
         existing, block, source=str(path), legacy=load_legacy_contract()
     )
-    return original, merged.encode("utf-8")
+    return target, original, merged.encode("utf-8")
 
 
 def write_rules(
@@ -247,11 +245,12 @@ def write_rules(
     backup: bool,
     expected_original: bytes | None | object = None,
 ) -> dict[str, object]:
-    original, content = planned_rules(path, rendering, root=root)
+    target, original, content = planned_rules(path, rendering, root=root)
     if expected_original is not None and original != expected_original:
         raise HostSetupError(f"write conflict while updating {path}")
+    # Replace the real file. os.replace on the symlink would remove the link.
     status, backup_path = atomic_write(
-        path, content, expected_original=original, backup=backup
+        target, content, expected_original=original, backup=backup
     )
     written = parse_managed_block(content.decode("utf-8"), source=str(path))
     notice = notice_in(written.text) if rendering.overflow and written else None
@@ -266,7 +265,7 @@ def write_rules(
 def block_status(path: Path, rendering: Rendering, *, root: Path) -> str:
     """Compare a host's live block with what sync would write now."""
     try:
-        original, content = planned_rules(path, rendering, root=root)
+        _target, original, content = planned_rules(path, rendering, root=root)
     except HostSetupError:
         return "conflict"
     if original is None or START_MARKER.encode() not in original:

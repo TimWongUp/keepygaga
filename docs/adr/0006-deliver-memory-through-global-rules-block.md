@@ -4,6 +4,7 @@
 - Date: 2026-11-28
 - Supersedes: ADR 0001, ADR 0004
 - Amends: ADR 0003 (MCP server and Hooks), ADR 0005 (who writes the Fact date)
+- Amended: 2026-11-28 — working methods belong to host global rules, not Preferences.
 
 ## Context
 
@@ -24,7 +25,7 @@ A per-user background watcher (a LaunchAgent on macOS) runs `sync` when the Memo
 
 The memory model narrows with the new delivery:
 
-- **Ownership.** Keepygaga holds facts about the user that hold across projects and Agents: identity, preferences (including cross-Agent working methods), people, life, long-lived devices and environments, and a project overview index. Host global rules hold host-only practices and the safety and authorization red lines. Project documents hold project commands, constraints, pitfalls, terms, and decisions. Host built-in memories must not duplicate any of these. Task state, plans, one-off results, secrets, and anything recoverable from code, configuration, or Git are not written.
+- **Ownership.** Keepygaga holds facts about the user that hold across projects and Agents: identity (Profile), personal preferences (how to address them, language, tone, and reply format; conditional ones start with their trigger), people, life, long-lived devices and environments, and a project overview index. Host global rules hold how Agents work (working methods, boundaries, and output standards; shared parts stay synced across hosts) and the safety and authorization red lines. Project documents hold project commands, constraints, pitfalls, terms, and decisions. Host built-in memories must not duplicate any of these. Task state, plans, one-off results, secrets, and anything recoverable from code, configuration, or Git are not written.
 - **Profile** is a short introduction, at most about 300 characters, with no limit on the number of Facts. Other background moves to dynamic pages.
 - **Preferences** accept only `stated` Facts. A conditional preference starts with its trigger ("when doing X, …"). Preferences never widen permissions or override host red lines.
 - **Dynamic pages** contain declarative Facts only. A Fact that refines, corrects, or contradicts an existing one replaces it in place; an unresolved conflict is not written. Deleting a Fact or a page requires an explicit current-turn user request. Fixed pages are never deleted.

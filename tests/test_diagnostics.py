@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from keepygaga import host_adapters, installer, watcher
+from keepygaga import host_adapters, installer, sync, watcher
 from keepygaga.diagnostics import run_doctor
 from keepygaga.host_common import HostSetupError
 from tests.conftest import write_page
@@ -107,3 +107,62 @@ def test_doctor_keeps_checking_hosts_after_one_host_fails(
     if watcher.supported():
         details = _check(payload, "watcher")["details"]
         assert details["log"] == str(watcher.log_path())  # type: ignore[index]
+
+
+def test_setup_sync_doctor_and_uninstall_follow_a_rules_symlink(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = tmp_path / "shared.md"
+    real.write_text("# Mine\n", encoding="utf-8")
+    custom = home / ".claude_personal"
+    custom.mkdir()
+    link = custom / "CLAUDE.md"
+    link.symlink_to(real)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(custom))
+    config = tmp_path / "config.toml"
+    memory = tmp_path / "memory"
+
+    installer.install(config, memory, ["claude-code"])
+    write_page(memory, "topics/tea.md", "- [stated] Oolong.")
+    synced = sync.sync_hosts(config)
+
+    assert link.is_symlink() and real.is_file() and not real.is_symlink()
+    body = real.read_text(encoding="utf-8")
+    assert body.startswith("# Mine\n") and "topics/tea.md" in body
+    hosts = synced["hosts"]
+    assert isinstance(hosts, dict)
+    assert hosts["claude-code"]["status"] == "applied"  # type: ignore[index]
+    assert _check(run_doctor(config), "host_blocks")["details"] == {
+        "hosts": {"claude-code": "current"}
+    }
+
+    installer.uninstall(config, ["claude-code"])
+
+    assert link.is_symlink()
+    remaining = real.read_text(encoding="utf-8")
+    assert remaining.startswith("# Mine\n")
+    assert "Agent Contract" not in remaining
+
+
+def test_install_refuses_dangling_and_directory_rules_symlinks(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    custom = home / ".claude_personal"
+    custom.mkdir()
+    link = custom / "CLAUDE.md"
+    link.symlink_to(tmp_path / "missing.md")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(custom))
+    config = tmp_path / "config.toml"
+    memory = tmp_path / "memory"
+
+    with pytest.raises(HostSetupError, match="dangling symlink"):
+        installer.install(config, memory, ["claude-code"])
+    assert link.is_symlink() and not (tmp_path / "missing.md").exists()
+
+    link.unlink()
+    target = tmp_path / "rules-dir"
+    target.mkdir()
+    link.symlink_to(target, target_is_directory=True)
+    with pytest.raises(HostSetupError, match="directory target"):
+        installer.install(config, memory, ["claude-code"])
+    assert link.is_symlink() and target.is_dir() and not any(target.iterdir())

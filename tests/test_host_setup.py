@@ -407,3 +407,69 @@ def test_uninstall_removes_block_and_is_idempotent(
     assert first["rules"]["status"] == "applied"  # type: ignore[index]
     assert second["status"] == "no_op"
     assert (home / "AGENTS.md").read_text(encoding="utf-8").rstrip() == "mine"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="shell-script fake Codex is POSIX-only")
+def test_symlinked_codex_rules_setup_and_uninstall_keep_the_link(
+    tmp_path: Path, memory_root: Path, config_file: Path
+) -> None:
+    home = _codex_home(tmp_path)
+    real = tmp_path / "shared.md"
+    real.write_text("# Mine\n", encoding="utf-8")
+    link = home / "AGENTS.md"
+    link.symlink_to(real)
+    binary = _fake_codex(tmp_path)
+    config = config_for(memory_root)
+
+    host_setup.setup_codex_host(
+        config_file, config, codex_home=home, codex_binary=binary
+    )
+    (home / "registered").touch()
+    (home / "config.toml").write_text(
+        '[mcp_servers.keepygaga]\ncommand = "keepygaga-mcp"\n\n'
+        '[mcp_servers.other]\ncommand = "other"\n',
+        encoding="utf-8",
+    )
+    removed = host_setup.uninstall_codex_host(
+        config_file, config, codex_home=home, codex_binary=binary
+    )
+
+    written = real.read_text(encoding="utf-8")
+    config_text = (home / "config.toml").read_text(encoding="utf-8")
+    assert link.is_symlink() and real.is_file() and not real.is_symlink()
+    assert written.startswith("# Mine\n") and "Agent Contract" not in written
+    assert removed["rules"]["status"] == "applied"  # type: ignore[index]
+    assert removed["mcp"]["status"] == "applied"  # type: ignore[index]
+    assert "[mcp_servers.other]" in config_text and "keepygaga]" not in config_text
+
+
+@pytest.mark.skipif(os.name == "nt", reason="shell-script fake Codex is POSIX-only")
+def test_uninstall_skips_dangling_codex_rules_and_still_removes_mcp(
+    tmp_path: Path, memory_root: Path, config_file: Path
+) -> None:
+    home = _codex_home(tmp_path)
+    (home / "registered").touch()
+    (home / "config.toml").write_text(
+        '[mcp_servers.keepygaga]\ncommand = "keepygaga-mcp"\n\n'
+        '[mcp_servers.other]\ncommand = "other"\n',
+        encoding="utf-8",
+    )
+    link = home / "AGENTS.md"
+    link.symlink_to(tmp_path / "missing.md")
+    binary = _fake_codex(tmp_path)
+
+    removed = host_setup.uninstall_codex_host(
+        config_file,
+        config_for(memory_root),
+        codex_home=home,
+        codex_binary=binary,
+    )
+
+    rules = removed["rules"]
+    config_text = (home / "config.toml").read_text(encoding="utf-8")
+    assert isinstance(rules, dict)
+    assert rules["status"] == "skipped"
+    assert rules["reason"] == "rules file is a dangling symlink"
+    assert link.is_symlink() and not (tmp_path / "missing.md").exists()
+    assert removed["mcp"]["status"] == "applied"  # type: ignore[index]
+    assert "[mcp_servers.other]" in config_text and "keepygaga]" not in config_text
