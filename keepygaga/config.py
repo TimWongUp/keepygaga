@@ -7,9 +7,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-PROFILE_PAGE_LIMIT = 2000
-DYNAMIC_PAGE_LIMIT = 5000
-DYNAMIC_PAGE_LIMITS = {"topics": 50, "areas": 50, "people": 100}
+DEFAULT_BLOCK_BYTES = 8192
+# Store quotas retired with the Store; older configs may still carry them.
+RETIRED_LIMIT_FIELDS = frozenset(
+    {
+        "fixed_page_chars",
+        "dynamic_page_chars",
+        "topics_pages",
+        "areas_pages",
+        "people_pages",
+    }
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_ENV_VAR = "KEEPYGAGA_CONFIG"
@@ -41,26 +49,14 @@ DEFAULT_CONFIG_PATH = _default_config_path()
 
 @dataclass
 class MemoryLimitsConfig:
-    fixed_page_chars: int = PROFILE_PAGE_LIMIT
-    dynamic_page_chars: int = DYNAMIC_PAGE_LIMIT
-    topics_pages: int = DYNAMIC_PAGE_LIMITS["topics"]
-    areas_pages: int = DYNAMIC_PAGE_LIMITS["areas"]
-    people_pages: int = DYNAMIC_PAGE_LIMITS["people"]
+    block_bytes: int = DEFAULT_BLOCK_BYTES
 
     def __post_init__(self) -> None:
-        for name, value in vars(self).items():
-            if type(value) is not int or value < 1:
-                raise ValueError(f"memory.limits.{name} must be a positive integer")
+        if type(self.block_bytes) is not int or self.block_bytes < 1:
+            raise ValueError("memory.limits.block_bytes must be a positive integer")
 
     def as_dict(self) -> dict[str, int]:
-        return dict(vars(self))
-
-    def dynamic_pages(self) -> dict[str, int]:
-        return {
-            "topics": self.topics_pages,
-            "areas": self.areas_pages,
-            "people": self.people_pages,
-        }
+        return {"block_bytes": self.block_bytes}
 
 
 @dataclass
@@ -107,10 +103,11 @@ def load_config(path: Path | str | None = None) -> KeepygagaConfig:
     if raw_limits is not None:
         if not isinstance(raw_limits, dict):
             raise ValueError("memory.limits must be a TOML table")
-        known = set(vars(config.memory.limits))
-        unknown = sorted(set(raw_limits) - known)
+        unknown = sorted(set(raw_limits) - {"block_bytes"} - RETIRED_LIMIT_FIELDS)
         if unknown:
             raise ValueError("unknown memory.limits field(s): " + ", ".join(unknown))
-        config.memory.limits = MemoryLimitsConfig(**raw_limits)
+        config.memory.limits = MemoryLimitsConfig(
+            **{key: value for key, value in raw_limits.items() if key == "block_bytes"}
+        )
         config.limits_source = str(config_path)
     return config

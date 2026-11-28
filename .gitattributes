@@ -1,0 +1,2 @@
+# Versioned contract fixtures are pinned by digest, so their bytes must not change on checkout.
+contracts/** text eol=lf

@@ -47,12 +47,12 @@ body:
     id: environment
     attributes:
       label: Environment
-      description: Include the exact Keepygaga version, install channel, OS, Python version, and MCP host.
+      description: Include the exact Keepygaga version, install channel, OS, Python version, and Agent host.
       placeholder: |
         Keepygaga: 0.4.0 (uv tool)
         OS: Ubuntu 24.04
         Python: 3.12.x
-        MCP host: ...
+        Agent host: ...
     validations:
       required: true
   - type: textarea

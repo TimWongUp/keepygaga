@@ -1,11 +1,17 @@
-"""Ownership-aware merging for Keepygaga hook fragments."""
+"""Ownership-aware removal of Hook commands that earlier Keepygaga releases installed.
+
+Keepygaga no longer ships Hooks. Setup, repair, and uninstall still strip the owned
+commands of earlier releases and leave every unrelated Hook untouched.
+"""
 
 from __future__ import annotations
 
+import os
 import shlex
 import sys
 import warnings
 from copy import deepcopy
+from pathlib import Path
 from typing import Any, Literal
 
 FRAGMENT_SCHEMA = "keepygaga-hook-fragment-v1"
@@ -252,4 +258,78 @@ def merge_hook_fragment(
         else:
             raise HookFragmentError(f"live event {event!r} must be a list")
     merged[target] = cleaned
+    return merged
+
+
+OWNER = "keepygaga-hook-v1"
+HOOK_ACTIONS = ("context", "route", "closeout")
+_HOOK_SCRIPTS = ("context_hook.py", "memory_route_hook.py", "closeout_hook.py")
+LEGACY_HOOK_RELATIVE_ROOTS = (
+    Path("Code/agent-hook-runtime/hooks"),
+    Path(".codex/hooks"),
+    Path(".claude/hooks"),
+    Path(".workbuddy/hooks"),
+    Path(".gemini/config/hooks"),
+)
+_PLATFORMS = {
+    "codex": "codex",
+    "claude": "claude",
+    "workbuddy": "workbuddy",
+    "grok": "grok",
+    "hermes": "hermes",
+    "antigravity": "agy_cli",
+}
+
+
+def strip_fragment(
+    host: str, *, launcher: Path | None, config_path: Path
+) -> dict[str, Any]:
+    """Describe every Hook command an earlier release owned on this host."""
+    platform = _PLATFORMS.get(host)
+    if platform is None:
+        raise ValueError(f"unsupported Keepygaga hook host: {host}")
+    token_sets: list[list[str]] = []
+    executable_names = {"keepygaga", "keepygaga.exe"}
+    if launcher is not None:
+        executable_names.add(launcher.name)
+        variants = {(launcher.as_posix(), config_path.as_posix())}
+        if os.name == "nt":
+            variants.add((str(launcher), str(config_path)))
+        token_sets.extend(
+            [command, "--config", config, "hook", "run", action]
+            for command, config in sorted(variants)
+            for action in HOOK_ACTIONS
+        )
+    home = Path.home()
+    token_sets.extend(
+        [str(home / root / script), platform]
+        for root in LEGACY_HOOK_RELATIVE_ROOTS
+        for script in _HOOK_SCRIPTS
+    )
+    return {
+        "schema": FRAGMENT_SCHEMA,
+        "host": host,
+        "merge_target": "shared-context-bootstrap"
+        if host == "antigravity"
+        else "hooks",
+        "owned_command_markers": [],
+        "owned_command_token_sets": token_sets,
+        "owned_command_suffix_token_sets": [],
+        "owned_command_signatures": [
+            [executable, action, f"--owner={OWNER}", platform]
+            for executable in sorted(executable_names)
+            for action in HOOK_ACTIONS
+        ],
+        "payload": {},
+    }
+
+
+def strip_owned_hooks(
+    existing: dict[str, Any], fragment: dict[str, Any]
+) -> dict[str, Any]:
+    """Remove owned commands; drop the hook target only if stripping emptied it."""
+    merged = merge_hook_fragment(existing, fragment)
+    target = fragment["merge_target"]
+    if target not in existing and merged.get(target) in ({}, []):
+        merged.pop(target, None)
     return merged

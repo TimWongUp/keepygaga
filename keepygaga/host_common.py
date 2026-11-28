@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any
 
 from keepygaga.config import PROJECT_ROOT, KeepygagaConfig
-from keepygaga.diagnostics import run_doctor
 from keepygaga.version import CONTRACT_VERSION
 
 START_MARKER = "<!-- KEEPYGAGA:START -->"
@@ -56,65 +55,15 @@ def json_result(status: str, **values: object) -> dict[str, object]:
     return {"status": status, **values}
 
 
-def validate_host_source(
-    config_path: Path, config: KeepygagaConfig
-) -> tuple[Path, dict[str, object]]:
+def validate_host_source(config_path: Path, config: KeepygagaConfig) -> Path:
+    """Host setup needs only a configured, initialized Memory Root; format is advisory."""
+    del config_path
     if not config.memory.root.strip():
         raise HostSetupError("memory.root is not configured")
-    doctor = run_doctor(config_path.resolve(), project_root=PROJECT_ROOT)
-    checks = doctor.get("checks")
-    if not isinstance(checks, list):
-        raise HostSetupError("Doctor did not return a checks list")
-    memory_check = next(
-        (
-            check
-            for check in checks
-            if isinstance(check, Mapping) and check.get("id") == "memory_tree"
-        ),
-        None,
-    )
-    details = memory_check.get("details") if isinstance(memory_check, Mapping) else None
-    memory_status = (
-        memory_check.get("status") if isinstance(memory_check, Mapping) else None
-    )
-    permission_warnings = (
-        details.get("permission_warnings") if isinstance(details, Mapping) else None
-    )
-    has_permission_warning = bool(
-        isinstance(permission_warnings, list) and permission_warnings
-    )
-    page_limit_exceeded = (
-        details.get("dynamic_page_limit_exceeded")
-        if isinstance(details, Mapping)
-        else None
-    )
-    has_page_limit_warning = isinstance(page_limit_exceeded, Mapping) and any(
-        value is True for value in page_limit_exceeded.values()
-    )
-    soft_warning = (
-        memory_status == "warning"
-        and isinstance(details, Mapping)
-        and not has_permission_warning
-        and (details.get("split_recommended") is True or has_page_limit_warning)
-    )
-    invalid_checks = [
-        str(check.get("id", "unknown"))
-        for check in checks
-        if isinstance(check, Mapping)
-        and check.get("status") != "ok"
-        and check is not memory_check
-    ]
-    if memory_status != "ok" and not soft_warning:
-        source_status = (
-            details.get("source_status") if isinstance(details, Mapping) else None
-        )
-        suffix = f" ({source_status})" if isinstance(source_status, str) else ""
-        raise HostSetupError(f"memory tree did not pass Doctor{suffix}")
-    if invalid_checks:
-        raise HostSetupError(
-            f"Doctor reported non-ok checks: {', '.join(invalid_checks)}"
-        )
-    return Path(config.memory.root).expanduser().resolve(), doctor
+    root = Path(config.memory.root).expanduser().resolve()
+    if not root.is_dir():
+        raise HostSetupError(f"Memory Root is not initialized: {root}")
+    return root
 
 
 def _contract_path() -> Path:
@@ -193,7 +142,8 @@ def parse_managed_block(text: str, *, source: str) -> ManagedBlock | None:
     return ManagedBlock(block_start, block_end, text[block_start:block_end])
 
 
-def load_canonical_contract(path: Path | None = None) -> str:
+def load_agent_contract(path: Path | None = None) -> str:
+    """Return the packaged Contract source, starting with its version line."""
     contract_path = (path or _contract_path()).resolve()
     try:
         text = contract_path.read_text(encoding="utf-8")
@@ -201,23 +151,16 @@ def load_canonical_contract(path: Path | None = None) -> str:
         raise HostSetupError(
             f"Agent Contract could not be read: {contract_path}"
         ) from exc
-    block = parse_managed_block(text, source=str(contract_path))
-    if block is None or block.text != text:
-        raise HostSetupError(
-            "canonical Agent Contract must contain exactly one managed block"
-        )
+    text = text.replace("\r\n", "\n")
     version_line = f"{VERSION_PREFIX}{CONTRACT_VERSION} -->"
-    lines = block.text.splitlines()
-    if lines.count(version_line) != 1:
+    lines = text.splitlines()
+    if not lines or lines[0] != version_line or lines.count(version_line) != 1:
         raise HostSetupError(
-            "canonical Agent Contract must contain contract version "
-            f"{CONTRACT_VERSION} exactly once"
+            f"Agent Contract must start with contract version {CONTRACT_VERSION}"
         )
-    if any("HASH" in line.upper() or "SHA256" in line.upper() for line in lines[:3]):
-        raise HostSetupError("canonical Agent Contract must use version-only ownership")
-    if not text.endswith("\n"):
-        text += "\n"
-    return text
+    if START_MARKER in text or END_MARKER in text:
+        raise HostSetupError("Agent Contract source must not contain block markers")
+    return text.rstrip("\n") + "\n"
 
 
 def load_legacy_contract(path: Path | None = None) -> str:
@@ -373,6 +316,7 @@ def atomic_write(
     content: bytes,
     *,
     expected_original: bytes | None | object = EXPECTED_ANY,
+    backup: bool = True,
 ) -> tuple[str, str | None]:
     ensure_safe_parent(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -384,7 +328,9 @@ def atomic_write(
     if original == content:
         return "no_op", None
 
-    backup = exclusive_backup(path, original) if original is not None else None
+    backup_path = (
+        exclusive_backup(path, original) if backup and original is not None else None
+    )
     mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{path.name}.keepygaga-", dir=path.parent
@@ -404,7 +350,7 @@ def atomic_write(
     except Exception:
         temporary.unlink(missing_ok=True)
         raise
-    return "applied", str(backup) if backup else None
+    return "applied", str(backup_path) if backup_path else None
 
 
 def read_utf8(path: Path) -> str:
@@ -448,43 +394,3 @@ def captured_output(
 
 def captured_streams(completed: subprocess.CompletedProcess[str]) -> str:
     return f"{completed.stderr or ''}\n{completed.stdout or ''}"
-
-
-def _probe_python(
-    python: Path, *, statement: str, expected_stdout: str, label: str
-) -> None:
-    if not os.access(python, os.X_OK):
-        raise HostSetupError(f"{label} is not executable: {python}")
-    try:
-        probe = run_captured(
-            [str(python), "-I", "-c", statement],
-            timeout=15,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise HostSetupError(f"{label} probe could not run: {exc}") from exc
-    if probe.returncode != 0 or probe.stdout != expected_stdout:
-        detail = captured_output(probe) or "unknown Python error"
-        raise HostSetupError(f"{label} probe failed: {detail}")
-
-
-def probe_keepygaga_python(python: Path) -> None:
-    token = "keepygaga-mcp-python-ok\n"
-    _probe_python(
-        python,
-        statement=(
-            f"import keepygaga.server; __import__('sys').stdout.write({token!r})"
-        ),
-        expected_stdout=token,
-        label="Keepygaga Python",
-    )
-
-
-def validate_hook_command_path(path: Path, *, label: str) -> None:
-    value = str(path)
-    unsafe = {"\x00", "\r", "\n", '"', "$", "`"}
-    if os.name == "nt":
-        unsafe.update({"%", "!", "^", "&", "|", "<", ">"})
-    else:
-        unsafe.add("\\")
-    if any(character in value for character in unsafe):
-        raise HostSetupError(f"{label} contains unsafe shell characters: {path}")

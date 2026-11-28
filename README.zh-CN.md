@@ -17,20 +17,18 @@ Keepygaga 只保存少量、能跨任务长期发挥作用的信息：用户是�
 产品刻意分成三个界面：
 
 - **Obsidian 或其他 Markdown 编辑器**供人查看、纠正和整理记忆。
-- **MCP、Hook 与 Agent Contract**让 Agent 在明确约束下读取和修改记忆。
-- **`keepygaga` CLI**是薄的安装与运维控制面，只负责宿主接线、状态、诊断、修复、升级和卸载，不承担日常记忆浏览或编辑。
+- **各宿主全局规则里的托管块**下发 Agent Contract、Profile、Preferences 与 Memory Index；Agent 用原生文件工具直接读写 Memory Root。
+- **`keepygaga` CLI** 负责安装和维护这条交付链：`sync`、`check`、`doctor`、宿主接线、状态、修复和卸载，不承担日常记忆浏览或编辑。
 
-Keepygaga 独立提供完整运行时：八个 raw Tool 的 MCP Server、精简全局 Agent Contract、内置跨宿主 Hook，以及 CLI 控制面。它不依赖数据库、向量索引、源码 checkout 或外部 Hook Runtime；Obsidian 是推荐的人类界面，不是运行依赖。
+Keepygaga 不需要数据库、向量索引、MCP Server、Hook 或源码 checkout；Obsidian 是推荐的人类界面，不是运行依赖。
 
-核心记忆由 `profile.md`、`preferences.md` 以及 `topics/`、`areas/`、`people/` 的直属页面组成。持续项目共用可选的规范索引 `areas/projects.md`，它随首条项目 Fact 创建：每个项目只用一条 Fact 保存简介、规范项目真源及可核验的最新已整合成果与发布状态，后续变化直接替换原 Fact，不设重大里程碑门槛。Git 项目须核对规范远端主分支；只有已发布 Release 所指 tag commit 包含该成果时，才记录其发布版本。完整历史、术语、架构、操作说明、重要决定与当前状态仍由项目仓库或其他直接真源负责。
+核心记忆由 `profile.md`、`preferences.md` 以及 `topics/`、`areas/`、`people/` 的直属页面组成。每页 frontmatter 只有 `description` 与 `aliases`，正文每行一条 Fact：`- [stated|observed] content [YYYY-MM-DD]`。持续项目共用可选索引 `areas/projects.md`，每个项目一行：项目名、一句话简介、规范真源和整体阶段；版本、发布和近期进展现查，不进记忆。
 
-宿主原生记忆可以继续负责该宿主的会话召回与项目内学习；Keepygaga 只负责应当随用户跨宿主流动的少量稳定事实。进入来源选择的长期要求只能二选一：希望所有接入 Agent 都遵循的用户偏好进入 `preferences.md`，只约束某一 Agent 的规则留在该宿主的有效全局规则入口。文风和代码风格本身不能决定归属；用户没有说明适用范围时，Agent 必须先询问，并且同一含义只能由一个来源负责。项目规则留在项目真源，不进入这次选择。
+`keepygaga sync` 渲染一个托管块，写入每个已登记宿主的全局规则文件，只替换块内内容。块内依次为 Agent Contract、Profile、Preferences，以及 Memory Index：先给出 Memory Root 绝对路径并标明是数据，再按分区每页一行 `path — description (aliases)`。任务命中索引条目时 Agent 才读取该页。macOS 上由用户级 LaunchAgent 在 Memory Root 变化时运行 `sync`，并每五分钟兜底一次以覆盖原地改写；其他平台在编辑后手动运行 `keepygaga sync`。
 
-公开 MCP Tool 固定为 `list`、`read`、`create`、`add`、`update`、`move`、`rename`、`delete`。
+块体积不超过 8 KB（UTF-8，`[memory.limits] block_bytes`）。超限时 `sync` 先去掉索引 aliases，再去掉 description；仍放不下就保留上一次合规的块，并加一行提示，写明该精简哪一页、超了多少字节。`keepygaga check` 只读报告格式问题；格式错误只报告不阻止，单页出错不影响其他页的渲染。
 
-会话启动时只注入 `profile.md`、`preferences.md`、一条共享路由规则和三个动态分区的描述。Agent 将这些描述视为一级语义路由：任务依赖其覆盖的信息，且当前请求或 live direct source 尚未提供时，先对相应分区调用 `list`，再按返回的 path、description 与 aliases 选择并读取页面。新建或语义更新的 Fact 会获得由 Store 生成的本地日期后缀；已有无日期 Fact 仍可读取，升级也不会改写 Memory Root。
-
-已有项目页面的 Contract 3 用户，应在下次按当前 Agent Contract 写入项目记忆前完成[项目索引迁移](docs/operations.md#project-index-migration)。
+宿主原生记忆可以继续负责该宿主的会话召回与项目内学习。Keepygaga 只保存关于用户本人、跨项目跨 Agent 都成立的稳定事实；宿主全局规则保存仅对该宿主成立的做法和安全与授权红线；项目文档保存项目命令、术语与决策。
 
 ## 安装
 
@@ -63,41 +61,33 @@ uv tool update-shell
 keepygaga install --yes --host codex --host claude-code
 ```
 
-当前适配 Codex、Claude Code、WorkBuddy、Grok、Hermes 与 Antigravity CLI。安装器只管理目标宿主的 `keepygaga` MCP 注册、Keepygaga 托管的 Agent Contract 块和 Hook 条目，保留其他配置。
+当前适配 Codex、Claude Code、WorkBuddy、Grok、Hermes 与 Antigravity CLI。对每个选中宿主，`install` 写入托管块；在已核实配置项的宿主上授予 Memory Root 写权限（Codex 为 `sandbox_workspace_write.writable_roots`，Claude Code 为 `permissions.additionalDirectories`）；并清除旧版本留下的 `keepygaga` MCP 注册和 Keepygaga 自有 Hook。其他配置保持不变。
 
 默认配置与记忆目录使用各平台原生路径。非交互首次安装如需复用已有私有记忆树，可传入 `--memory-root`；不要把记忆树放进公开或自动发布目录。
 
-新安装会写入五项可选记忆容量设置，保留当前默认值并附带调整说明；已有配置文件不会被升级流程改写。编辑当前 `config.toml` 后，下一次 MCP 调用会重新加载这些仅由 Store 使用的限制，不需要刷新 Tool Schema：
+新安装会写入块体积上限及默认值；已有配置文件不会被改写，旧版 Store 容量字段可读但不再生效：
 
 ```toml
 [memory.limits]
-# 调高可容纳更丰富的 Profile/Preferences；调低可减少基础上下文占用。
-fixed_page_chars = 2000
-# 调高可使用更少、更大的动态页；调低会更早建议拆页。
-dynamic_page_chars = 5000
-# 调高可增加 topics 页面；调低不会删除已有页面。
-topics_pages = 50
-# 调高可增加 areas 页面；调低不会删除已有页面。
-areas_pages = 50
-# 调高可增加 people 页面；调低不会删除已有页面。
-people_pages = 100
+# sync 写入全局规则的托管块最大 UTF-8 字节数。
+block_bytes = 8192
 ```
-
-所有值都必须是正整数。调低后，Doctor 会报告已有超限内容并限制后续扩张，但不会删除或重写记忆；repair 输入上限始终由 `dynamic_page_chars × 2` 派生。
 
 ## 运维
 
 ```shell
+keepygaga sync
+keepygaga check
+keepygaga doctor --json
 keepygaga status
 keepygaga status --latest-version vX.Y.Z --host codex
 keepygaga repair --yes
-keepygaga doctor --json
 keepygaga uninstall --yes
 ```
 
-`status` 只把安装状态文件当作发现线索，并明确标识仍需真实宿主验证的部分。传入最新官方版本标签和当前宿主后，它会只读返回 `update`、`initialize`、`activate`、`repair`、`no_op` 或 `manual_review`；找不到 launcher 则属于独立的首次安装分支。`repair` 依据 live 配置重新对齐已记录宿主；`uninstall` 只拆除 Keepygaga 接线，保留配置与记忆树。
+`sync` 只在块内容变化时写文件；`check` 只读；`doctor` 另外检查配置、块体积、宿主块是否过期和后台监视器。`status` 只把安装状态文件当作发现线索；传入最新官方版本标签和当前宿主后，它会只读返回 `update`、`initialize`、`activate`、`repair`、`no_op` 或 `manual_review`；找不到 launcher 则属于独立的首次安装分支。`repair` 重新对齐已记录宿主；`uninstall` 移除托管块和旧版 MCP、Hook 注册，卸载最后一个已登记宿主时同时移除 LaunchAgent；配置、记忆树和已授予的目录权限保留。
 
-只更新当前宿主时，下载新版 wheel 与同一 Release 的 `SHA256SUMS`，在安装前立即重新校验将要执行的绝对路径，把该命令的 `UV_TOOL_DIR` 设为规划版 `status` 返回的 `lifecycle.tool_root`，再运行 `uv tool install --force /absolute/private/path/keepygaga-X.Y.Z-py3-none-any.whl`，最后执行 `keepygaga install --yes --host HOST`。所有宿主共用被替换的运行时，因此 `install` 会同时从其他已记录宿主中删除已退役动作的 Keepygaga Hook 命令（`sibling_hooks`）。它不新增任何 Hook，手动移除的 Hook 不会被写回；这些宿主的其他 Hook、MCP 注册和规则保持不变。整体对齐仍落后的宿主列为 `stale_hosts`；报告该列表，确定要对齐所有已记录宿主时再运行 `keepygaga repair --yes`。
+只更新当前宿主时，下载新版 wheel 与同一 Release 的 `SHA256SUMS`，在安装前立即重新校验将要执行的绝对路径，把该命令的 `UV_TOOL_DIR` 设为规划版 `status` 返回的 `lifecycle.tool_root`，再运行 `uv tool install --force /absolute/private/path/keepygaga-X.Y.Z-py3-none-any.whl`，最后执行 `keepygaga install --yes --host HOST`。本版本没有 Hook 命令，因此 `install` 会同时从其他已记录宿主中删除 Keepygaga 自有的 Hook 命令（`sibling_hooks`），并同步所有已登记宿主的托管块。整体对齐仍落后的宿主列为 `stale_hosts`；运行 `keepygaga repair --yes` 对齐它们。
 
 `keepygaga upgrade` 返回 `manual_review`，不修改运行时或宿主：`uv tool upgrade` 无法发现更新的版本化 Release wheel。安装来源与包管理器分别判断；本地下载的归档不会保留官方下载 URL，因此替换运行时前需要独立核实原安装来源。同版本下仍可初始化或对齐宿主，无需替换运行时。
 
@@ -107,13 +97,12 @@ Claude Code 生命周期命令遵循 `CLAUDE_CONFIG_DIR`；安装、状态检查
 
 ## 集成结构
 
-- 宿主 MCP 注册统一指向稳定启动器 `keepygaga-mcp`。
-- 精简 Agent Contract 只保留稳定安全与路由规则。
-- 完整读取、收敛、mutation、冲突与 receipt 协议由协商后的 MCP Server instructions 下发（现代 discovery 或旧式 initialize 握手）。
-- 内置 Context Bootstrap 和无状态 Memory Route 会投影到各宿主支持的原生事件；路由提醒包含完成前检查，不再注册 PostToolUse 收尾 Hook。未接入的表面采用文档化降级，Grok 的记忆指引由托管 Agent Contract 提供。
-- 应用、Agent Contract、Hook 协议、安装状态和记忆 schema 分别演进版本。
+- 所有接入宿主都会在会话开始和压缩后读取自己的全局规则文件，所以托管块无需 MCP 或 Hook 就能到达每个会话，包括子代理。
+- 会话中对记忆的修改从下一个会话起可见。
+- Memory Index 作为数据出现在全局规则里：条目保持为简短路由标签；加载全局规则的子代理也能看到 `people/` 索引。
+- 应用、Agent Contract、安装状态和记忆 schema 分别演进版本。
 
-配置级测试只证明投影、保留、幂等与失败边界；只有真实客户端或官方诊断确认 `keepygaga` 注册和八个 Tool 后，才能称为现场验证。
+配置级测试只证明投影、保留、幂等与失败边界；只有真实客户端加载了托管块，才能称为现场验证。
 
 ## 开发验证
 
@@ -122,7 +111,7 @@ uv sync
 uv run pytest -q
 uv run ruff check .
 uv run pyright
-uv run python scripts/smoke_mcp_server.py
+uv run python scripts/smoke_sync.py
 uv build
 uv run python scripts/check_distribution.py dist/*
 ```

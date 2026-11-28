@@ -4,13 +4,5 @@
 root = "/path/to/your/agents-memory"
 
 [memory.limits]
-# Raise for richer profile/preferences; lower to reduce baseline context.
-fixed_page_chars = 2000
-# Raise for fewer, larger routed pages; lower to encourage earlier splitting.
-dynamic_page_chars = 5000
-# Raise to allow more topic pages; lowering never deletes existing pages.
-topics_pages = 50
-# Raise to allow more area pages; lowering never deletes existing pages.
-areas_pages = 50
-# Raise to allow more people pages; lowering never deletes existing pages.
-people_pages = 100
+# Maximum UTF-8 size of the managed block that sync writes into global rules.
+block_bytes = 8192
