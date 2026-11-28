@@ -30,6 +30,7 @@ from keepygaga.host_common import (
     captured_output,
     captured_streams,
     ensure_regular_target,
+    ensure_safe_parent,
     exclusive_backup,
     json_result,
     load_legacy_contract,
@@ -44,12 +45,13 @@ from keepygaga.legacy_hooks import strip_fragment, strip_owned_hooks
 from keepygaga.sync import Rendering, planned_rules, render_block, write_rules
 
 FULL_ACCESS = "danger-full-access"
+READ_ONLY = "read-only"
 
 
 def _read_codex_rules_candidate(path: Path) -> tuple[bytes | None, str]:
     """Read a Codex rules candidate without changing its original bytes."""
-    if path.is_symlink() or path.exists():
-        ensure_regular_target(path)
+    ensure_safe_parent(path)
+    ensure_regular_target(path)
     if not path.exists():
         return None, ""
     try:
@@ -285,6 +287,27 @@ def _prepare_codex_access(codex_home: Path, root: Path) -> FilePlan:
     return FilePlan(path, original, rendered.encode("utf-8"))
 
 
+def _codex_access(codex_home: Path, root: Path) -> dict[str, object]:
+    """Grant access, but warn when a read-only sandbox makes the grant ineffective."""
+    result = _apply(_prepare_codex_access(codex_home, root))
+    path = codex_home / "config.toml"
+    if _parsed_config(_read_config(path)[1], path).get("sandbox_mode") != READ_ONLY:
+        return result
+    return {
+        **result,
+        "status": "warning",
+        "written": result["status"] == "applied",
+        "message": "the Codex sandbox is read-only, so the Memory Root write access "
+        "has no effect; sandbox_mode was left unchanged",
+    }
+
+
+def _changed(value: object) -> bool:
+    return isinstance(value, Mapping) and (
+        value.get("status") == "applied" or value.get("written") is True
+    )
+
+
 def _apply(plan: FilePlan) -> dict[str, object]:
     if plan.content is None or plan.content == plan.original:
         return json_result("no_op", path=str(plan.path))
@@ -391,10 +414,7 @@ def _run_steps(
             components.update(exc.components)
             raise HostSetupPartialError(str(exc), components) from exc
         except Exception as exc:
-            if any(
-                isinstance(value, Mapping) and value.get("status") == "applied"
-                for value in components.values()
-            ):
+            if any(_changed(value) for value in components.values()):
                 raise HostSetupPartialError(str(exc), components) from exc
             if isinstance(exc, HostSetupError):
                 raise
@@ -415,11 +435,12 @@ def _locked(home: Path, action: Callable[[], dict[str, object]]) -> dict[str, ob
 
 
 def _overall(components: Mapping[str, object]) -> str:
-    applied = any(
-        isinstance(value, Mapping) and value.get("status") == "applied"
+    if any(
+        isinstance(value, Mapping) and value.get("status") == "warning"
         for value in components.values()
-    )
-    return "applied" if applied else "no_op"
+    ):
+        return "warning"
+    return "applied" if any(map(_changed, components.values())) else "no_op"
 
 
 def setup_codex_host(
@@ -440,7 +461,7 @@ def setup_codex_host(
         return _run_steps(
             [
                 ("mcp", lambda: remove_codex_mcp(home, codex_binary=codex_binary)),
-                ("access", lambda: _apply(_prepare_codex_access(home, root))),
+                ("access", lambda: _codex_access(home, root)),
                 ("rules", lambda: reconcile_codex_rules(home, rendering, root=root)),
                 ("hooks", lambda: _apply(hooks)),
             ]

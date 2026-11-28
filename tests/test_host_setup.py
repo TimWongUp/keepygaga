@@ -270,6 +270,26 @@ def test_access_is_unchanged_when_codex_already_allows_writes(
     assert host_setup._prepare_codex_access(home, memory_root).content is None
 
 
+def test_access_warns_when_the_codex_sandbox_is_read_only(
+    tmp_path: Path, memory_root: Path
+) -> None:
+    home = _codex_home(tmp_path)
+    config = home / "config.toml"
+    config.write_text('sandbox_mode = "read-only"\n', encoding="utf-8")
+
+    first = host_setup._codex_access(home, memory_root)
+    second = host_setup._codex_access(home, memory_root)
+
+    assert first["status"] == "warning" and first["written"] is True
+    assert second["status"] == "warning" and second["written"] is False
+    assert "read-only" in str(first["message"])
+    text = config.read_text(encoding="utf-8")
+    assert text.startswith('sandbox_mode = "read-only"\n') and str(memory_root) in text
+    assert host_setup._overall({"access": first, "rules": {"status": "applied"}}) == (
+        "warning"
+    )
+
+
 @pytest.mark.skipif(os.name == "nt", reason="shell-script fake Codex is POSIX-only")
 def test_setup_removes_legacy_wiring_and_is_idempotent(
     tmp_path: Path, memory_root: Path, config_file: Path

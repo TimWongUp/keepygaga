@@ -84,11 +84,19 @@ def normalize_text(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
+# Every character str.splitlines() breaks on, plus NUL.
+LINE_BREAKS = frozenset("\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029\x00")
+
+
+def _breaks_line(text: str) -> bool:
+    return not LINE_BREAKS.isdisjoint(text)
+
+
 def _one_line(value: object) -> str | None:
     if not isinstance(value, str):
         return None
     stripped = normalize_text(value).strip()
-    if not stripped or "\n" in stripped or "\x00" in stripped:
+    if not stripped or _breaks_line(stripped):
         return None
     return stripped
 
@@ -158,7 +166,7 @@ def _parse_aliases(raw_aliases: object, issues: list[Issue]) -> tuple[str, ...]:
 
 
 def _parse_fact(line: str, number: int, issues: list[Issue]) -> Fact | None:
-    match = FACT_LINE_RE.fullmatch(line)
+    match = None if _breaks_line(line) else FACT_LINE_RE.fullmatch(line)
     if match is None:
         issues.append(
             Issue(

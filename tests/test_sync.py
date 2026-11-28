@@ -70,18 +70,40 @@ def test_memory_text_cannot_forge_block_markers(memory_root: Path) -> None:
     assert "<!-- KEEPYGAGA:END --> trick" not in block
 
 
+def test_unicode_line_breaks_cannot_split_block_lines(memory_root: Path) -> None:
+    write_page(memory_root, "topics/tea.md", description="Tea\u2028## Fake heading")
+    write_page(memory_root, "profile.md", "- [stated] One\x85## Fake")
+
+    block = sync.render_block(config_for(memory_root)).block
+
+    assert block is not None
+    assert len(block.splitlines()) == block.count("\n")
+    assert "## Fake" not in block
+    assert "- topics/tea.md\n" in block
+
+
+def test_symlinked_rules_file_is_a_conflict(memory_root: Path, tmp_path: Path) -> None:
+    target = tmp_path / "elsewhere.md"
+    target.write_text("theirs\n", encoding="utf-8")
+    rules = tmp_path / "AGENTS.md"
+    rules.symlink_to(target)
+    rendering = sync.render_block(config_for(memory_root))
+
+    assert sync.block_status(rules, rendering, root=memory_root) == "conflict"
+    with pytest.raises(HostSetupError):
+        sync.write_rules(rules, rendering, root=memory_root, backup=False)
+    assert target.read_text(encoding="utf-8") == "theirs\n"
+
+
 def test_index_drops_aliases_then_descriptions_to_fit(memory_root: Path) -> None:
     _populate(memory_root)
     full = sync.render_block(config_for(memory_root))
     assert full.block is not None
     aliases = len(" (drinks)") + len(" (A)")
+    limit = full.size - aliases + sync.notice_reserve(full.size)
 
-    no_aliases = sync.render_block(
-        config_for(memory_root, block_bytes=full.size - aliases)
-    )
-    paths_only = sync.render_block(
-        config_for(memory_root, block_bytes=full.size - aliases - 1)
-    )
+    no_aliases = sync.render_block(config_for(memory_root, block_bytes=limit))
+    paths_only = sync.render_block(config_for(memory_root, block_bytes=limit - 1))
 
     assert no_aliases.index == "no_aliases"
     assert "- topics/tea.md — Tea\n" in (no_aliases.block or "")
@@ -115,6 +137,28 @@ def test_over_limit_keeps_last_good_block_with_notice(
     assert retained.replace(over.notice + "\n\n", "", 1) == last_good
     assert sync.size_of(retained) <= limit
     assert sync.block_status(rules, over, root=memory_root) == "current"
+    assert "The previous block is kept." in retained
+
+
+def test_over_limit_keeps_a_block_written_at_the_edge_of_the_limit(
+    memory_root: Path, tmp_path: Path
+) -> None:
+    _populate(memory_root)
+    rules = tmp_path / "AGENTS.md"
+    size = sync.render_block(config_for(memory_root)).size
+    limit = size + sync.notice_reserve(size)
+    good = sync.render_block(config_for(memory_root, block_bytes=limit))
+    assert good.block is not None
+    sync.write_rules(rules, good, root=memory_root, backup=False)
+    write_page(memory_root, "preferences.md", "- [stated] " + "x" * 900)
+
+    over = sync.render_block(config_for(memory_root, block_bytes=limit))
+    sync.write_rules(rules, over, root=memory_root, backup=False)
+
+    retained = rules.read_text(encoding="utf-8")
+    assert over.block is None
+    assert "- Lives here.\n" in retained and "- topics/tea.md — Tea" in retained
+    assert sync.size_of(retained) <= limit
 
 
 def test_over_limit_without_previous_block_writes_contract_and_notice(
@@ -133,6 +177,7 @@ def test_over_limit_without_previous_block_writes_contract_and_notice(
 
     text = rules.read_text(encoding="utf-8")
     assert "## Agent Contract" in text and sync.NOTICE_PREFIX in text
+    assert "Memory sections are omitted until it fits." in text
     assert "## Profile" not in text
 
 

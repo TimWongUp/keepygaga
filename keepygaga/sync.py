@@ -16,13 +16,15 @@ from keepygaga.host_common import (
     VERSION_PREFIX,
     HostSetupError,
     atomic_write,
+    ensure_regular_target,
+    ensure_safe_parent,
     json_result,
     load_agent_contract,
     load_legacy_contract,
     merge_managed_contract,
     parse_managed_block,
 )
-from keepygaga.pages import MemorySnapshot, Page, load_memory
+from keepygaga.pages import LINE_BREAKS, MemorySnapshot, Page, load_memory
 from keepygaga.paths import DYNAMIC_DIRS
 from keepygaga.version import CONTRACT_VERSION
 
@@ -30,6 +32,10 @@ TITLE = "# Keepygaga Memory"
 NOTICE_PREFIX = "> Keepygaga sync paused:"
 ROOT_PLACEHOLDER = "<Memory Root>"
 INDEX_LEVELS = ("full", "no_aliases", "paths_only")
+
+
+# check rejects these already; rendering still never lets them split a line.
+_LINE_BREAKS = dict.fromkeys(map(ord, LINE_BREAKS), " ")
 
 
 @dataclass(frozen=True)
@@ -40,12 +46,39 @@ class Rendering:
     index: str
     size: int
     limit: int
-    notice: str | None = None
+    overflow: tuple[int, str, int] | None = None
+
+    @property
+    def notice(self) -> str | None:
+        """The notice shown when the previous block is kept."""
+        return notice_text(self, kept=True) if self.overflow else None
+
+
+def notice_text(rendering: Rendering, *, kept: bool) -> str:
+    assert rendering.overflow is not None
+    size, culprit, culprit_size = rendering.overflow
+    outcome = (
+        "The previous block is kept."
+        if kept
+        else "Memory sections are omitted until it fits."
+    )
+    return (
+        f"{NOTICE_PREFIX} memory needs {size} bytes, {size - rendering.limit} over the "
+        f"{rendering.limit}-byte limit; trim {culprit} ({culprit_size} bytes). {outcome}"
+    )
+
+
+def notice_reserve(limit: int) -> int:
+    """Bytes a notice line and its blank separator can take for this limit."""
+    worst = Rendering(
+        None, "over_limit", 0, limit, (10**12, "the Memory Index", 10**12)
+    )
+    return max(size_of(notice_text(worst, kept=kept)) for kept in (True, False)) + 2
 
 
 def _safe(text: str) -> str:
-    # Memory text must never forge or close the managed block.
-    return text.replace("<!--", "<\\!--")
+    # Memory text must never forge or close the managed block, or break its lines.
+    return text.translate(_LINE_BREAKS).replace("<!--", "<\\!--")
 
 
 def _fact_lines(page: Page) -> list[str]:
@@ -114,23 +147,21 @@ def render_block(config: KeepygagaConfig) -> Rendering:
     limit = config.memory.limits.block_bytes
     snapshot = load_memory(root)
     version, contract = _contract_lines(root)
+    # Every accepted block leaves room for a notice, so a later overflow can
+    # keep it instead of falling back to the Contract alone.
+    budget = limit - notice_reserve(limit)
     size = 0
     sections: dict[str, list[str]] = {}
     for level in INDEX_LEVELS:
         sections = _sections(snapshot, level)
         block = _assemble(version, contract, list(sections.values()))
         size = size_of(block)
-        if size <= limit:
+        if size <= budget:
             return Rendering(block, level, size, limit)
     parts = {name: size_of("\n".join(lines)) for name, lines in sections.items()}
     largest = max(parts, key=lambda name: parts[name])
     culprit = "the Memory Index" if largest == "index" else largest
-    notice = (
-        f"{NOTICE_PREFIX} the block needs {size} bytes, {size - limit} over the "
-        f"{limit}-byte limit; trim {culprit} ({parts[largest]} bytes). "
-        "This is the last block that fit."
-    )
-    return Rendering(None, "over_limit", size, limit, notice)
+    return Rendering(None, "over_limit", size, limit, (size, culprit, parts[largest]))
 
 
 def _with_notice(block: str, notice: str) -> str:
@@ -150,13 +181,13 @@ def desired_block(
     """Return the block to write, or None when even the minimal block is too large."""
     if rendering.block is not None:
         return rendering.block
-    assert rendering.notice is not None
     version, contract = _contract_lines(root)
     candidates = []
     current_version = f"{VERSION_PREFIX}{CONTRACT_VERSION} -->"
     if existing is not None and existing.split("\n")[1:2] == [current_version]:
-        candidates.append(_with_notice(existing, rendering.notice))
-    candidates.append(_with_notice(_assemble(version, contract, []), rendering.notice))
+        candidates.append(_with_notice(existing, notice_text(rendering, kept=True)))
+    omitted = notice_text(rendering, kept=False)
+    candidates.append(_with_notice(_assemble(version, contract, []), omitted))
     for candidate in candidates:
         if size_of(candidate) <= rendering.limit:
             return candidate
@@ -164,6 +195,9 @@ def desired_block(
 
 
 def _read_rules(path: Path) -> tuple[bytes | None, str]:
+    # Same link checks as atomic_write, so a symlinked file fails before any write.
+    ensure_safe_parent(path)
+    ensure_regular_target(path)
     try:
         original = path.read_bytes() if path.exists() else None
         return original, original.decode("utf-8") if original is not None else ""

@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from keepygaga.config import KeepygagaConfig, load_config
+from keepygaga.host_common import HostSetupError
 from keepygaga.pages import check_memory
 
 DOCTOR_SCHEMA = "keepygaga-doctor-v9"
@@ -67,7 +68,12 @@ def _delivery_checks(
     hosts = recorded_hosts(config_path)
     blocks: dict[str, str] = {}
     for host in hosts:
-        path = host_rules_path(host)
+        try:
+            path = host_rules_path(host)
+        except (HostSetupError, OSError):
+            # One unreadable host home must not hide the others.
+            blocks[host] = "conflict"
+            continue
         blocks[host] = (
             "missing" if path is None else block_status(path, rendering, root=root)
         )
@@ -92,6 +98,7 @@ def _delivery_checks(
                 if state == "current"
                 else f"background sync LaunchAgent is {state}; run keepygaga repair --yes",
                 state=state,
+                log=str(watcher.log_path()),
             )
         )
     return checks

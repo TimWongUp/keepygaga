@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import subprocess
+import tomllib
 from collections.abc import Callable, Mapping, MutableMapping
 from copy import deepcopy
 from dataclasses import dataclass
@@ -30,6 +31,7 @@ from keepygaga.host_common import (
     HostSetupPartialError,
     atomic_write,
     ensure_regular_target,
+    ensure_safe_parent,
     exclusive_backup,
     json_result,
     load_legacy_contract,
@@ -327,8 +329,14 @@ def _settings_plan(
     return FilePlan(path, original, None if merged == existing else _json_bytes(merged))
 
 
-def _rules_removal(path: Path) -> dict[str, object]:
+def _check_rules_target(path: Path) -> None:
+    # The same link checks atomic_write applies, run before anything is written.
+    ensure_safe_parent(path)
     ensure_regular_target(path)
+
+
+def _rules_removal(path: Path) -> dict[str, object]:
+    _check_rules_target(path)
     if not path.exists():
         return _absent(path, "global rules file")
     try:
@@ -411,6 +419,7 @@ class Target:
 def _rules_step(path: Path, target: Target | None) -> Callable[[], dict[str, object]]:
     """Validate the rules file now so a corrupt block fails before any write."""
     if target is None:
+        _check_rules_target(path)
         if path.exists():
             remove_managed_contract(
                 read_utf8(path), source=str(path), legacy=load_legacy_contract()
@@ -545,12 +554,19 @@ def _grok_keepygaga_registrations(binary: Path, home: Path) -> int:
 
 
 def _grok_config_mentions_keepygaga(home: Path) -> bool:
+    """Whether Grok's config.toml has a `[mcp_servers.<keepygaga>]` table."""
     path = home / "config.toml"
     ensure_regular_target(path)
     try:
-        return path.exists() and b"keepygaga" in path.read_bytes().lower()
-    except OSError as exc:
+        if not path.exists():
+            return False
+        loaded = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
         raise HostSetupError(f"Grok config could not be read: {path}") from exc
+    servers = loaded.get("mcp_servers")
+    return isinstance(servers, Mapping) and any(
+        isinstance(name, str) and name.casefold() == "keepygaga" for name in servers
+    )
 
 
 def _grok_binary(grok_binary: Path | None) -> Path:
@@ -592,6 +608,14 @@ def remove_grok_mcp(home: Path, *, grok_binary: Path | None) -> dict[str, object
     )
 
 
+def _has_managed_block(path: Path) -> bool:
+    try:
+        existing = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise HostSetupError(f"could not read Grok global rules: {path}") from exc
+    return parse_managed_block(existing, source=str(path)) is not None
+
+
 def resolve_grok_rules_path(home: Path) -> Path:
     try:
         by_name = {
@@ -601,6 +625,8 @@ def resolve_grok_rules_path(home: Path) -> Path:
         }
     except OSError as exc:
         raise HostSetupError(f"Grok home could not be inspected: {home}") from exc
+    for candidate in by_name.values():
+        _check_rules_target(candidate)
     title_case = by_name.get("Agents.md")
     upper_case = by_name.get("AGENTS.md")
     if title_case is None and upper_case is None:
@@ -614,16 +640,11 @@ def resolve_grok_rules_path(home: Path) -> Path:
         raise HostSetupError("Grok global rules could not be compared") from exc
     if upper_case is None or same_file:
         return title_case
-    managed: list[Path] = []
-    for candidate in (title_case, upper_case):
-        try:
-            existing = candidate.read_text(encoding="utf-8")
-        except (OSError, UnicodeError) as exc:
-            raise HostSetupError(
-                f"could not read Grok global rules: {candidate}"
-            ) from exc
-        if parse_managed_block(existing, source=str(candidate)) is not None:
-            managed.append(candidate)
+    managed = [
+        candidate
+        for candidate in (title_case, upper_case)
+        if _has_managed_block(candidate)
+    ]
     if len(managed) > 1:
         raise HostSetupError("Grok global rules contain duplicate Keepygaga blocks")
     return managed[0] if managed else title_case
@@ -739,9 +760,45 @@ def _remove_hermes_hooks(
     changed = _plain_data(before) != _plain_data(desired)
     if changed and desired is None:
         merged.pop("hooks", None)
-    elif changed:
+    elif changed and not _strip_in_place(merged.get("hooks"), desired):
         merged["hooks"] = desired
     return changed
+
+
+def _strip_in_place(current: Any, desired: Any) -> bool:
+    """Delete removed events and entries from the loaded YAML so comments survive.
+
+    Returns False when the change is not a pure deletion; the caller then replaces
+    the whole section.
+    """
+    if not isinstance(current, MutableMapping) or not isinstance(desired, Mapping):
+        return False
+    if not set(desired) <= set(current):
+        return False
+    for event in list(current):
+        if event not in desired:
+            del current[event]
+            continue
+        if not _strip_entries(current[event], list(desired[event])):
+            return False
+    return True
+
+
+def _strip_entries(entries: Any, kept: list[Any]) -> bool:
+    if _plain_data(entries) == kept:
+        return True
+    if not isinstance(entries, list):
+        return False
+    keep: list[int] = []
+    for index, entry in enumerate(entries):
+        if len(keep) < len(kept) and _plain_data(entry) == kept[len(keep)]:
+            keep.append(index)
+    if len(keep) != len(kept):
+        return False
+    for index in reversed(range(len(entries))):
+        if index not in keep:
+            del entries[index]
+    return True
 
 
 def _hermes_config_plan(path: Path, config_path: Path) -> FilePlan:

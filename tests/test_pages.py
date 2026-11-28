@@ -74,6 +74,19 @@ def test_parse_keeps_valid_facts_and_reports_each_bad_line() -> None:
     assert "duplicate Fact" in messages
 
 
+def test_parse_rejects_every_splitlines_separator() -> None:
+    for separator in ("\u2028", "\u2029", "\x0b", "\x0c", "\x85"):
+        escaped = f"\\u{ord(separator):04x}"
+        page = parse_page(
+            f'---\ndescription: "a{escaped}b"\naliases: ["x{escaped}y"]\n---\n'
+            f"- [stated] one{separator}two\n",
+            "topics/x.md",
+        )
+
+        assert page.description is None and page.aliases == () and page.facts == ()
+        assert len(page.issues) == 3, separator
+
+
 def test_parse_without_frontmatter_still_reads_facts() -> None:
     page = parse_page("- [stated] kept\n", "topics/x.md")
 

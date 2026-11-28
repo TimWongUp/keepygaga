@@ -2,8 +2,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from keepygaga import installer
+import pytest
+
+from keepygaga import host_adapters, installer, watcher
 from keepygaga.diagnostics import run_doctor
+from keepygaga.host_common import HostSetupError
 from tests.conftest import write_page
 
 
@@ -81,3 +84,26 @@ def test_doctor_reports_over_limit_block(tmp_path: Path) -> None:
 
     assert block["status"] == "warning"
     assert "trim preferences.md" in str(block["message"])
+
+
+def test_doctor_keeps_checking_hosts_after_one_host_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = tmp_path / "config.toml"
+    installer.install(config, tmp_path / "memory", ["hermes", "grok"])
+    real = host_adapters.host_rules_path
+
+    def broken(host: str) -> Path | None:
+        if host == "grok":
+            raise HostSetupError("grok home is a symlink")
+        return real(host)
+
+    monkeypatch.setattr(host_adapters, "host_rules_path", broken)
+
+    payload = run_doctor(config)
+
+    blocks = _check(payload, "host_blocks")["details"]
+    assert blocks == {"hosts": {"hermes": "current", "grok": "conflict"}}
+    if watcher.supported():
+        details = _check(payload, "watcher")["details"]
+        assert details["log"] == str(watcher.log_path())  # type: ignore[index]

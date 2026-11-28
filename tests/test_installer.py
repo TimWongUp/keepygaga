@@ -131,6 +131,34 @@ def test_install_removes_sibling_hooks_and_reports_stale_hosts(
     assert result["next_step"] == "run keepygaga repair --yes to reconcile stale_hosts"
 
 
+def test_install_is_partial_when_a_sibling_cleanup_fails(tmp_path: Path) -> None:
+    from keepygaga.cli import main
+
+    config_path = tmp_path / "config.toml"
+    memory = tmp_path / "agents-memory"
+    installer.install(config_path, memory, ["hermes"])
+    hermes_config = Path.home() / ".hermes" / "config.yaml"
+    hermes_config.write_text("hooks: [unclosed\n", encoding="utf-8")
+
+    result = installer.install(config_path, memory, ["claude-code"])
+
+    assert result["sibling_hooks"]["hermes"]["status"] == "failed"  # type: ignore[index]
+    assert result["status"] == "partial_commit"
+    exit_code = main(
+        [
+            "--config",
+            str(config_path),
+            "install",
+            "--host",
+            "claude-code",
+            "--memory-root",
+            str(memory),
+            "--yes",
+        ]
+    )
+    assert exit_code == 1
+
+
 def test_uninstall_preserves_config_and_memory(tmp_path: Path, monkeypatch) -> None:
     config_path = tmp_path / "config.toml"
     memory_root = tmp_path / "agents-memory"

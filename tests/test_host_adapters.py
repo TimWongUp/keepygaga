@@ -173,6 +173,57 @@ def test_json_host_rejects_corrupt_rules_before_any_write(
     assert mcp.read_bytes() == original
 
 
+@pytest.mark.parametrize("uninstall", [False, True])
+def test_json_host_refuses_symlinked_rules_before_any_write(
+    home: Path, memory_root: Path, config_file: Path, tmp_path: Path, uninstall: bool
+) -> None:
+    mcp = home / ".claude.json"
+    _write_json(mcp, {"mcpServers": {"keepygaga": {}}})
+    original = mcp.read_bytes()
+    elsewhere = tmp_path / "elsewhere.md"
+    elsewhere.write_text("theirs\n", encoding="utf-8")
+    rules = home / ".claude" / "CLAUDE.md"
+    rules.parent.mkdir()
+    rules.symlink_to(elsewhere)
+    config = config_for(memory_root)
+    action = (
+        host_adapters.uninstall_claude_code_host
+        if uninstall
+        else host_adapters.setup_claude_code_host
+    )
+
+    with pytest.raises(HostSetupError, match="symlink"):
+        action(config_file, config)
+
+    assert mcp.read_bytes() == original
+    assert elsewhere.read_text(encoding="utf-8") == "theirs\n"
+
+
+def test_grok_refuses_symlinked_rules_candidate(
+    home: Path, memory_root: Path, config_file: Path, tmp_path: Path
+) -> None:
+    grok = home / ".grok"
+    grok.mkdir()
+    elsewhere = tmp_path / "elsewhere.md"
+    elsewhere.write_text("theirs\n", encoding="utf-8")
+    (grok / "AGENTS.md").symlink_to(elsewhere)
+
+    with pytest.raises(HostSetupError, match="symlink"):
+        host_adapters.setup_grok_host(config_file, config_for(memory_root))
+
+    assert elsewhere.read_text(encoding="utf-8") == "theirs\n"
+
+
+def test_grok_mention_outside_mcp_servers_is_not_a_registration(home: Path) -> None:
+    grok = home / ".grok"
+    grok.mkdir()
+    (grok / "config.toml").write_text(
+        '[notes]\ntext = "keepygaga was here"\n', encoding="utf-8"
+    )
+
+    assert not host_adapters._grok_config_mentions_keepygaga(grok)
+
+
 def test_json_host_uninstall_removes_block_and_legacy_only(
     home: Path, memory_root: Path, config_file: Path
 ) -> None:
@@ -199,9 +250,11 @@ def test_hermes_removes_mcp_and_hooks_and_manages_soul(
         "# comment kept\n"
         "model: x\n"
         "mcp_servers:\n  keepygaga:\n    command: keepygaga-mcp\n  other:\n    command: o\n"
-        "hooks:\n  pre_llm_call:\n"
+        "hooks:\n  # hooks comment kept\n  pre_llm_call:\n"
         f"  - command: {OWNED.format(action='context', host='hermes')}\n"
-        "  - command: mine\n",
+        "  - command: mine  # entry comment kept\n"
+        "  post_llm_call:\n"
+        f"  - command: {OWNED.format(action='closeout', host='hermes')}\n",
         encoding="utf-8",
     )
     config = config_for(memory_root)
@@ -212,6 +265,8 @@ def test_hermes_removes_mcp_and_hooks_and_manages_soul(
     text = (hermes / "config.yaml").read_text(encoding="utf-8")
     assert first["status"] == "applied" and second["status"] == "no_op"
     assert "# comment kept" in text and "other:" in text and "mine" in text
+    assert "# hooks comment kept" in text and "# entry comment kept" in text
+    assert "post_llm_call" not in text
     assert "keepygaga" not in text
     assert "## Agent Contract" in (hermes / "SOUL.md").read_text(encoding="utf-8")
 
@@ -243,7 +298,7 @@ def test_grok_removes_user_registration_through_cli(
     grok = home / ".grok"
     grok.mkdir()
     (grok / "config.toml").write_text(
-        '[mcp.keepygaga]\ncommand = "k"\n', encoding="utf-8"
+        '[mcp_servers.KeepyGaga]\ncommand = "k"\n', encoding="utf-8"
     )
     state = tmp_path / "registered"
     state.touch()

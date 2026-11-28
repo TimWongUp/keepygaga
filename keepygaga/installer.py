@@ -9,7 +9,7 @@ import re
 import subprocess
 import sys
 import tomllib
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
@@ -511,7 +511,7 @@ def install(
         if host in SUPPORTED_HOSTS and recorded != _host_state(host)
     ]
     return {
-        "status": "applied" if changed else "no_op",
+        "status": _install_status(changed, results, sibling_hooks, delivery),
         "version": __version__,
         "config": config_result,
         "memory": initialized,
@@ -528,6 +528,27 @@ def install(
             else {}
         ),
     }
+
+
+def _statuses(parts: Iterable[object]) -> set[str]:
+    return {str(part.get("status")) for part in parts if isinstance(part, Mapping)}
+
+
+def _install_status(
+    changed: bool,
+    hosts: Mapping[str, object],
+    sibling_hooks: Mapping[str, object],
+    delivery: Mapping[str, object],
+) -> str:
+    """A failed sibling cleanup, sync, or watcher makes the whole install partial."""
+    failures = (_statuses(sibling_hooks.values()) & {"failed", "partial_commit"}) | (
+        _statuses(delivery.values()) & {"error"}
+    )
+    if failures:
+        return "partial_commit" if changed else "error"
+    if "warning" in _statuses(hosts.values()):
+        return "warning"
+    return "applied" if changed else "no_op"
 
 
 def _deliver(config_path: Path, memory_root: Path) -> dict[str, dict[str, object]]:
@@ -607,18 +628,22 @@ def uninstall(config_path: Path, hosts: Sequence[str]) -> dict[str, object]:
         if config.memory.root.strip()
         else default_memory_root()
     )
-    watched = (
-        watcher.uninstall()
-        if not state_hosts
-        else {"status": "no_op", "reason": "other hosts are still recorded"}
-    )
+    watched: dict[str, object]
+    try:
+        watched = (
+            watcher.uninstall()
+            if not state_hosts
+            else {"status": "no_op", "reason": "other hosts are still recorded"}
+        )
+    except (HostSetupError, OSError) as exc:
+        watched = {"status": "error", "message": str(exc)}
+    applied = "applied" in _statuses((*results.values(), watched))
     return {
         "status": (
-            "applied"
-            if any(
-                isinstance(value, Mapping) and value.get("status") == "applied"
-                for value in (*results.values(), watched)
-            )
+            ("partial_commit" if applied else "error")
+            if watched["status"] == "error"
+            else "applied"
+            if applied
             else "no_op"
         ),
         "hosts": results,

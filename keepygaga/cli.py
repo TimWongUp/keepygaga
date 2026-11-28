@@ -257,7 +257,11 @@ def _run_installer_command(
         _print({"status": "invalid_source", "message": str(exc)})
         return 1
     _print(payload)
-    failed = payload.get("status") in {"error", "manual_review"} or any(
+    failed = payload.get("status") in {
+        "error",
+        "manual_review",
+        "partial_commit",
+    } or any(
         isinstance(part, Mapping) and part.get("status") == "error"
         for part in (payload.get("sync"), payload.get("watcher"))
     )
