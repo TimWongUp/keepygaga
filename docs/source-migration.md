@@ -17,7 +17,7 @@ For every in-scope host:
 
 This step is complete when every possible injection source for the selected Memory Root is either known or explicitly blocks the affected candidate.
 
-## Confirm one owner
+## Confirm placement
 
 Extract only durable candidates:
 
@@ -43,7 +43,7 @@ Show one concise plan before mutation:
 
 Identify every removal by host, absolute path, and exact byte range or unique surrounding anchors in the captured digest. Ambiguous repeated text, Unicode-confusable variants, mixed paragraphs, and normalization-sensitive matches require user-led editing.
 
-This step is complete when each candidate has confirmed content, one owner, and current authorization for every exact write or removal.
+This step is complete when each candidate has confirmed content and current authorization for every exact write or removal. A cross-host working method keeps one synonymous copy in each host's global rules. The same meaning is not repeated between rules and preferences, or twice inside one host.
 
 ## Apply isolated migration units
 

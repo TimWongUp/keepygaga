@@ -30,6 +30,7 @@ from keepygaga.host_common import (
     HostSetupError,
     HostSetupPartialError,
     atomic_write,
+    dangling_rules_symlink,
     ensure_regular_target,
     ensure_safe_parent,
     exclusive_backup,
@@ -422,6 +423,12 @@ class Target:
 def _rules_step(path: Path, target: Target | None) -> Callable[[], dict[str, object]]:
     """Validate the rules file now so a corrupt block fails before any write."""
     if target is None:
+        if dangling_rules_symlink(path):
+            return lambda: json_result(
+                "skipped",
+                path=str(path),
+                reason="rules file is a dangling symlink",
+            )
         resolved = resolve_rules_path(path)
         if resolved.exists():
             remove_managed_contract(
@@ -619,7 +626,7 @@ def _has_managed_block(path: Path) -> bool:
     return parse_managed_block(existing, source=str(path)) is not None
 
 
-def resolve_grok_rules_path(home: Path) -> Path:
+def resolve_grok_rules_path(home: Path, *, validate: bool = True) -> Path:
     try:
         by_name = {
             entry.name: entry
@@ -628,8 +635,9 @@ def resolve_grok_rules_path(home: Path) -> Path:
         }
     except OSError as exc:
         raise HostSetupError(f"Grok home could not be inspected: {home}") from exc
-    for candidate in by_name.values():
-        _check_rules_target(candidate)
+    if validate:
+        for candidate in by_name.values():
+            _check_rules_target(candidate)
     title_case = by_name.get("Agents.md")
     upper_case = by_name.get("AGENTS.md")
     if title_case is None and upper_case is None:
@@ -691,7 +699,7 @@ def _grok(
             _hooks_file_plan(home / "hooks" / name, fragment)
             for name in _GROK_HOOK_FILES
         ]
-        rules_path = resolve_grok_rules_path(home)
+        rules_path = resolve_grok_rules_path(home, validate=target is not None)
         steps: list[tuple[str, Callable[[], dict[str, object]]]] = [
             ("mcp", lambda: remove_grok_mcp(home, grok_binary=grok_binary)),
             ("rules", _rules_step(rules_path, target)),

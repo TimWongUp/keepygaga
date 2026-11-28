@@ -10,6 +10,7 @@ from keepygaga.pages import (
     FACT_LINE_RE,
     PROFILE_CHAR_LIMIT,
     check_memory,
+    default_page,
     load_memory,
     parse_page,
     render_page,
@@ -43,13 +44,15 @@ def test_contract_fixtures_match_manifest_and_parser() -> None:
         )
         assert canonical.issues == ()
         assert render_page(canonical) == canonical_text
-        assert canonical.description == DEFAULT_DESCRIPTIONS[name]
+        if name == "profile.md":
+            assert canonical.description == DEFAULT_DESCRIPTIONS[name]
         assert [fact.content for fact in legacy.facts] == [
             fact.content for fact in canonical.facts
         ]
         assert legacy.facts[0].date is None
         assert [issue.severity for issue in legacy.issues] == ["legacy"]
         assert "name, sources" in legacy.issues[0].message
+    assert DEFAULT_DESCRIPTIONS["preferences.md"] in default_page("preferences.md")
 
 
 def test_parse_keeps_valid_facts_and_reports_each_bad_line() -> None:

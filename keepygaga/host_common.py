@@ -280,6 +280,23 @@ def ensure_regular_target(path: Path) -> None:
         raise HostSetupError(f"target could not be inspected: {path}") from exc
 
 
+def dangling_rules_symlink(path: Path) -> bool:
+    """True when the rules file itself is a symlink and its target does not exist.
+
+    Setup and sync keep refusing this through ``resolve_rules_path``. Uninstall
+    treats it as nothing to remove. A symlink parent is still refused here.
+    ``realpath`` has already removed symlink components from a resolved target,
+    so callers do not inspect that target's parents again.
+    """
+    ensure_safe_parent(path)
+    try:
+        if _is_junction(path) or not path.is_symlink():
+            return False
+        return not Path(os.path.realpath(path)).exists()
+    except OSError as exc:
+        raise HostSetupError(f"target could not be inspected: {path}") from exc
+
+
 def resolve_rules_path(path: Path) -> Path:
     """Return the regular file a global-rules read or replacement must use.
 
@@ -301,7 +318,6 @@ def resolve_rules_path(path: Path) -> Path:
                 raise HostSetupError(f"refusing dangling symlink: {path}")
             if resolved.is_dir():
                 raise HostSetupError(f"refusing directory target: {path}")
-            ensure_safe_parent(resolved)
             ensure_regular_target(resolved)
             return resolved
         if not path.exists() and not path.parent.is_dir():

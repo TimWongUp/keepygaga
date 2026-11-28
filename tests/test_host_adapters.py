@@ -238,6 +238,43 @@ def test_grok_mention_outside_mcp_servers_is_not_a_registration(home: Path) -> N
     assert not host_adapters._grok_config_mentions_keepygaga(grok)
 
 
+def test_uninstall_skips_a_dangling_rules_symlink_and_still_removes_mcp(
+    home: Path, memory_root: Path, config_file: Path, tmp_path: Path
+) -> None:
+    link = home / ".claude" / "CLAUDE.md"
+    link.parent.mkdir()
+    link.symlink_to(tmp_path / "missing.md")
+    _write_json(home / ".claude.json", {"mcpServers": {"keepygaga": {}, "other": {}}})
+
+    result = host_adapters.uninstall_claude_code_host(
+        config_file, config_for(memory_root)
+    )
+
+    rules = result["rules"]
+    assert isinstance(rules, dict)
+    assert rules["status"] == "skipped"
+    assert rules["reason"] == "rules file is a dangling symlink"
+    assert link.is_symlink() and not (tmp_path / "missing.md").exists()
+    assert _json(home / ".claude.json") == {"mcpServers": {"other": {}}}
+
+
+def test_grok_uninstall_skips_a_dangling_rules_symlink(
+    home: Path, memory_root: Path, config_file: Path, tmp_path: Path
+) -> None:
+    grok = home / ".grok"
+    grok.mkdir()
+    link = grok / "AGENTS.md"
+    link.symlink_to(tmp_path / "missing.md")
+
+    result = host_adapters.uninstall_grok_host(config_file, config_for(memory_root))
+
+    rules = result["rules"]
+    assert isinstance(rules, dict)
+    assert rules["status"] == "skipped"
+    assert rules["reason"] == "rules file is a dangling symlink"
+    assert link.is_symlink() and not (tmp_path / "missing.md").exists()
+
+
 def test_json_host_uninstall_removes_block_and_legacy_only(
     home: Path, memory_root: Path, config_file: Path
 ) -> None:

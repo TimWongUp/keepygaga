@@ -29,6 +29,7 @@ from keepygaga.host_common import (
     atomic_write,
     captured_output,
     captured_streams,
+    dangling_rules_symlink,
     ensure_regular_target,
     exclusive_backup,
     json_result,
@@ -48,8 +49,12 @@ FULL_ACCESS = "danger-full-access"
 READ_ONLY = "read-only"
 
 
-def _read_codex_rules_candidate(path: Path) -> tuple[bytes | None, str]:
+def _read_codex_rules_candidate(
+    path: Path, *, missing_if_dangling: bool = False
+) -> tuple[bytes | None, str]:
     """Read a Codex rules candidate without changing its original bytes."""
+    if missing_if_dangling and dangling_rules_symlink(path):
+        return None, ""
     target = resolve_rules_path(path)
     if not target.exists():
         return None, ""
@@ -61,12 +66,16 @@ def _read_codex_rules_candidate(path: Path) -> tuple[bytes | None, str]:
 
 
 def _select_codex_rules_candidate(
-    codex_home: Path,
+    codex_home: Path, *, missing_if_dangling: bool = False
 ) -> tuple[Path, bytes | None, str]:
     override = codex_home / "AGENTS.override.md"
     agents = codex_home / "AGENTS.md"
-    override_original, override_text = _read_codex_rules_candidate(override)
-    agents_original, agents_text = _read_codex_rules_candidate(agents)
+    override_original, override_text = _read_codex_rules_candidate(
+        override, missing_if_dangling=missing_if_dangling
+    )
+    agents_original, agents_text = _read_codex_rules_candidate(
+        agents, missing_if_dangling=missing_if_dangling
+    )
     if override_original is not None and override_text.strip():
         if START_MARKER in agents_text or END_MARKER in agents_text:
             parse_managed_block(agents_text, source=str(agents))
@@ -478,14 +487,24 @@ def setup_codex_host(
 
 def remove_codex_rules(codex_home: Path) -> dict[str, object]:
     legacy = load_legacy_contract()
-    target, original, existing = _select_codex_rules_candidate(codex_home)
+    target, original, existing = _select_codex_rules_candidate(
+        codex_home, missing_if_dangling=True
+    )
+    if dangling_rules_symlink(target):
+        return json_result(
+            "skipped",
+            path=str(target),
+            reason="rules file is a dangling symlink",
+        )
     if original is None:
         return json_result(
             "no_op", path=str(target), reason="global rules file was not found"
         )
     removed = remove_managed_contract(existing, source=str(target), legacy=legacy)
+    # Replace the real file. os.replace on the symlink would remove the link.
+    resolved = resolve_rules_path(target)
     status, backup = atomic_write(
-        target, removed.encode("utf-8"), expected_original=original
+        resolved, removed.encode("utf-8"), expected_original=original
     )
     return json_result(status, path=str(target), backup=backup)
 
@@ -523,10 +542,13 @@ def uninstall_codex_host(
 
     def run() -> dict[str, object]:
         hooks = _prepare_codex_hook_strip(home, config_path)
-        _target, _original, existing = _select_codex_rules_candidate(home)
-        remove_managed_contract(
-            existing, source=str(_target), legacy=load_legacy_contract()
+        _target, original, existing = _select_codex_rules_candidate(
+            home, missing_if_dangling=True
         )
+        if original is not None:
+            remove_managed_contract(
+                existing, source=str(_target), legacy=load_legacy_contract()
+            )
         return _run_steps(
             [
                 ("rules", lambda: remove_codex_rules(home)),
