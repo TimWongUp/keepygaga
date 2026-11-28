@@ -30,7 +30,7 @@ The memory model narrows with the new delivery:
 - **Dynamic pages** contain declarative Facts only. A Fact that refines, corrects, or contradicts an existing one replaces it in place; an unresolved conflict is not written. Deleting a Fact or a page requires an explicit current-turn user request. Fixed pages are never deleted.
 - **Project index** `areas/projects.md` keeps one line per project: name, one-sentence brief, canonical Authority, and overall stage (prototype, in daily use, frozen, or retired with its destination). Versions, releases, and recent outcomes are looked up live, not remembered.
 - **Frontmatter** is `description` and `aliases`. `name` is dropped and remains readable on legacy pages.
-- **Budget.** The rendered block targets 8 KB of UTF-8. `sync` warns above that, and the user decides whether to trim or raise the limit.
+- **Hard limit.** The rendered block never exceeds 8 KB of UTF-8, and `sync` never writes a larger one. When the rendering is too large, `sync` first shrinks the Memory Index: it drops aliases, then descriptions, leaving bare paths, because pages remain readable from disk. If the block still exceeds the limit, `sync` keeps the last block that fit and adds one notice line saying which page is over and by how many bytes, so every session sees that memory must be trimmed. `doctor` reports the same condition. Raising the limit is a configuration change the user makes explicitly.
 
 ## Considered options
 
@@ -45,7 +45,8 @@ The memory model narrows with the new delivery:
 - Subagents that load global rules also see the `people/` index; it can no longer be withheld from them.
 - Changes made during a session are visible from the next session, as before.
 - A host global-rules file grows by the rendered block, about 7 KB today, to roughly 19 KB. This stays under the documented size limits found so far (Codex `project_doc_max_bytes` 32 KiB, Antigravity CLI 24 KB per rules file); each host's actual limit for its global entry is verified during implementation.
-- Format, admission, and capacity rules lose Store enforcement. They become Contract rules, checked after the fact by `check` and `doctor`.
+- An over-limit Profile or Preferences page freezes delivery of the block at its last good version until the page is trimmed. Edits stay on disk, but no session sees them until then.
+- Format, admission, and per-page capacity rules lose Store enforcement. They become Contract rules, checked after the fact by `check` and `doctor`.
 - Implementation must:
   - remove the eight-tool constraint, the MCP instructions, the Hook adapters, and the Store mutation path;
   - update `AGENTS.md`, `CONTEXT.md`, `docs/architecture.md`, `docs/operations.md`, and `docs/agent-contract.md`;
