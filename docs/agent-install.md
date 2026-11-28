@@ -42,7 +42,7 @@ The user already authorized the selected ordinary install or update by invoking 
 
 The `upgrade` command provides manual guidance only. After `install` or `update`, verify the selected version with a fresh installed launcher, then rerun `keepygaga status --latest-version TAG --host HOST` and use its post-runtime `lifecycle.action` for the next section.
 
-This step is complete when the stable `keepygaga` and `keepygaga-mcp` launchers resolve to the selected version and the post-runtime lifecycle action is known, or when no runtime change was selected.
+This step is complete when the stable `keepygaga` launcher resolves to the selected version and the post-runtime lifecycle action is known, or when no runtime change was selected.
 
 ## 3. Initialize or reconcile the current host
 
@@ -56,9 +56,9 @@ Extract initialization candidates from the current host's effective global-rules
 
 If initialization or a concrete duplicate requires moving meanings between Home Pages and global rules, follow [Home Page source migration](source-migration.md). That is an exception branch, not part of a routine update, activation, repair, or `no_op` run.
 
-For a default host home, or Claude Code with `CLAUDE_CONFIG_DIR` set, use `keepygaga install --yes --host HOST`; on first initialization with a selected non-default Memory Root, add `--memory-root PATH`. This idempotent command creates missing empty structure, preserves existing pages, registers the MCP server, and projects the managed Contract and owned Hooks for the current host.
+For a default host home, or Claude Code with `CLAUDE_CONFIG_DIR` set, use `keepygaga install --yes --host HOST`; on first initialization with a selected non-default Memory Root, add `--memory-root PATH`. This idempotent command creates missing empty structure, preserves existing pages, writes the managed block, grants Memory Root access where verified, removes the legacy `keepygaga` MCP registration and Keepygaga Hooks for the current host, syncs every recorded host, and installs the macOS LaunchAgent.
 
-Keep `CLAUDE_CONFIG_DIR` set for every Claude lifecycle operation so MCP, rules, and Hooks resolve to the same effective directory. `--yes` never prompts; it reuses the configured Memory Root or the platform default and requires an explicit host.
+Keep `CLAUDE_CONFIG_DIR` set for every Claude lifecycle operation so settings, rules, and the legacy MCP file resolve to the same effective directory. `--yes` never prompts; it reuses the configured Memory Root or the platform default and requires an explicit host.
 
 For other custom host homes with an existing valid config and initialized Memory Root, use `keepygaga --config CONFIG host setup HOST --host-home PATH`, or `--codex-home PATH` for Codex. First installation into a custom home remains outside the recommended path and returns `manual_review`.
 
@@ -68,7 +68,7 @@ This step is complete when the current host reports `applied` or `no_op` without
 
 ## 4. Verify and report
 
-Run `keepygaga status --latest-version TAG --host HOST` and `keepygaga doctor --json`. Confirm the selected application version, current host registration, managed Contract, owned Hooks, config path, and Memory Root. Run the bounded MCP initialize smoke when available; call the result `protocol_verified` only after the expected eight-tool surface responds, and `live_verified` only after the real host reloads and exposes it.
+Run `keepygaga status --latest-version TAG --host HOST` and `keepygaga doctor --json`. Confirm the selected application version, the current host's block is `current`, no legacy wiring remains, the config path, and the Memory Root. Call the result `live_verified` only after a new session of the real host shows the managed block.
 
 Report:
 

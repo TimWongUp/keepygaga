@@ -1,4 +1,3 @@
-import base64
 import json
 import subprocess
 import sys
@@ -21,30 +20,6 @@ def test_no_subcommand_prints_help(capsys) -> None:
 def test_unknown_subcommand_is_a_usage_error() -> None:
     with pytest.raises(SystemExit):
         cli.main(["unknown"])
-
-
-def test_route_command_does_not_load_memory_or_host_implementations() -> None:
-    probe = subprocess.run(
-        [
-            sys.executable,
-            "-I",
-            "-c",
-            (
-                "import sys; import keepygaga.cli; "
-                "keepygaga.cli.main(['hook', 'run', 'route', '--host', 'codex', "
-                "'--event', 'UserPromptSubmit']); "
-                "assert 'keepygaga.host_setup' not in sys.modules; "
-                "assert 'keepygaga.host_adapters' not in sys.modules; "
-                "assert 'keepygaga.memory_store' not in sys.modules; "
-                "assert 'pydantic' not in sys.modules"
-            ),
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-        input="{}",
-    )
-    assert probe.returncode == 0, probe.stderr
 
 
 def test_non_hermes_adapters_do_not_load_yaml_runtime() -> None:
@@ -443,57 +418,6 @@ def test_cli_uses_environment_config_path(tmp_path: Path, monkeypatch) -> None:
     assert (memory_root / "profile.md").is_file()
 
 
-def test_hook_uses_encoded_absolute_config_path(
-    tmp_path: Path, monkeypatch, capsys
-) -> None:
-    config_path = tmp_path / "配置 with spaces" / "keepygaga.toml"
-    memory_root = tmp_path / "memory"
-    config_path.parent.mkdir()
-    config_path.write_text(
-        f'[memory]\nroot = "{memory_root.as_posix()}"\n',
-        encoding="utf-8",
-    )
-    assert cli.main(["--config", str(config_path), "memory", "init"]) == 0
-    capsys.readouterr()
-    token = base64.urlsafe_b64encode(str(config_path).encode("utf-8")).decode("ascii")
-    monkeypatch.setattr(sys.stdin, "read", lambda: '{"session_id":"encoded-config"}')
-
-    result = cli.main(
-        [
-            "hook",
-            "run",
-            "context",
-            "--host",
-            "codex",
-            "--event",
-            "SessionStart",
-            "--config-base64",
-            token,
-        ]
-    )
-
-    assert result == 0
-    assert "<keepygaga-bootstrap>" in capsys.readouterr().out
-
-
-@pytest.mark.parametrize("token", ["not+urlsafe", "cmVsYXRpdmUudG9tbA=="])
-def test_hook_rejects_invalid_encoded_config_path(token: str) -> None:
-    with pytest.raises(SystemExit, match="2"):
-        cli.main(
-            [
-                "hook",
-                "run",
-                "context",
-                "--host",
-                "codex",
-                "--event",
-                "SessionStart",
-                "--config-base64",
-                token,
-            ]
-        )
-
-
 def test_memory_init_reports_permission_error_as_json(
     tmp_path: Path,
     monkeypatch,
@@ -516,7 +440,7 @@ def test_memory_init_reports_permission_error_as_json(
 
     assert cli.main(["--config", str(config_path), "memory", "init"]) == 1
     output = capsys.readouterr().out
-    assert '"status": "permission_denied"' in output
+    assert '"status": "invalid_source"' in output
     assert "simulated permission failure" in output
 
 
@@ -542,7 +466,7 @@ def test_memory_init_reports_invalid_config_as_json(
     assert "configuration could not be loaded" in output
 
 
-def test_memory_init_rejects_malformed_existing_pages(
+def test_memory_init_keeps_malformed_pages_and_check_reports_them(
     tmp_path: Path,
     capsys,
 ) -> None:
@@ -555,22 +479,17 @@ def test_memory_init_rejects_malformed_existing_pages(
         encoding="utf-8",
     )
 
-    assert cli.main(["--config", str(config_path), "memory", "init"]) == 1
-    output = capsys.readouterr().out
-    assert '"status": "invalid_source"' in output
-    assert '"status": "no_op"' not in output
-    assert not (memory_root / "preferences.md").exists()
-    assert not (memory_root / ".keepygaga.lock").exists()
-    assert not any(
-        (memory_root / directory).exists()
-        for directory in ("topics", "areas", "people")
-    )
+    assert cli.main(["--config", str(config_path), "memory", "init"]) == 0
+    assert (memory_root / "profile.md").read_text(encoding="utf-8") == "malformed\n"
+    assert (memory_root / "preferences.md").exists()
+    capsys.readouterr()
+    assert cli.main(["--config", str(config_path), "check"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "error"
+    assert "profile.md" in report["pages"]
 
 
-def test_doctor_prints_json_and_reports_eight_tools(
-    tmp_path: Path,
-    capsys,
-) -> None:
+def test_doctor_and_sync_print_json(tmp_path: Path, capsys) -> None:
     config_path = tmp_path / "keepygaga.toml"
     memory_root = tmp_path / "memory"
     config_path.write_text(
@@ -578,13 +497,13 @@ def test_doctor_prints_json_and_reports_eight_tools(
         encoding="utf-8",
     )
     assert cli.main(["--config", str(config_path), "memory", "init"]) == 0
+    capsys.readouterr()
 
     assert cli.main(["--config", str(config_path), "doctor"]) == 0
-    captured = capsys.readouterr()
-    assert '"status": "ok"' in captured.out
-    assert '"tools"' in captured.out
-    assert '"list"' in captured.out
-    assert '"delete"' in captured.out
+    assert json.loads(capsys.readouterr().out)["status"] == "ok"
+    assert cli.main(["--config", str(config_path), "sync"]) == 0
+    synced = json.loads(capsys.readouterr().out)
+    assert synced["status"] == "no_op" and synced["hosts"] == {}
 
 
 @pytest.mark.parametrize("tty", [False, True])

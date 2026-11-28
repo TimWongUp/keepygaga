@@ -6,7 +6,7 @@ to review and maintain.
 ## Before you start
 
 - Search existing issues before opening a new one.
-- Open an issue first for changes to memory semantics, public MCP tools, file
+- Open an issue first for changes to memory semantics, the managed block, file
   formats, or host integration contracts.
 - Never include credentials, private memory pages, or identifying user data in
   issues, tests, logs, or pull requests.
@@ -36,11 +36,11 @@ Run the complete local validation before submitting a pull request:
 uv run ruff check .
 uv run pyright
 uv run pytest -q
-uv run python scripts/smoke_mcp_server.py
+uv run python scripts/smoke_sync.py
 ```
 
 Add or update tests when behavior changes. Update the relevant contract fixture
-or documentation when a public format, MCP schema, or operating procedure
+or documentation when a public format, the managed block, or an operating procedure
 changes.
 
 ## Pull requests

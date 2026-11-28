@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import base64
-import binascii
 import importlib
 import json
 import os
@@ -69,21 +67,6 @@ _OPTION_FLAGS = {
 }
 
 
-def _decode_config_path(value: str) -> Path:
-    try:
-        decoded = base64.b64decode(
-            value.encode("ascii"), altchars=b"-_", validate=True
-        ).decode("utf-8")
-    except (UnicodeError, ValueError, binascii.Error) as exc:
-        raise argparse.ArgumentTypeError("invalid encoded configuration path") from exc
-    if not decoded or "\x00" in decoded:
-        raise argparse.ArgumentTypeError("invalid encoded configuration path")
-    path = Path(decoded)
-    if not path.is_absolute():
-        raise argparse.ArgumentTypeError("encoded configuration path must be absolute")
-    return path
-
-
 def _validate_host_options(
     args: argparse.Namespace, parser: argparse.ArgumentParser
 ) -> None:
@@ -127,31 +110,15 @@ def _parser() -> argparse.ArgumentParser:
     uninstall.add_argument("--host", action="append", choices=_HOSTS, dest="hosts")
     uninstall.add_argument("--yes", action="store_true")
 
+    commands.add_parser("sync", help="write the managed block into recorded hosts")
+    commands.add_parser("check", help="report Memory Root format problems")
+
     doctor = commands.add_parser("doctor")
     doctor.add_argument("--json", action="store_true")
 
     memory = commands.add_parser("memory")
     memory_commands = memory.add_subparsers(dest="memory_command", required=True)
     memory_commands.add_parser("init")
-
-    hook = commands.add_parser("hook")
-    hook_commands = hook.add_subparsers(dest="hook_command", required=True)
-    hook_run = hook_commands.add_parser("run")
-    hook_run.add_argument("hook", choices=("context", "route"))
-    hook_run.add_argument("--owner", choices=("keepygaga-hook-v1",))
-    hook_run.add_argument(
-        "--host",
-        required=True,
-        choices=("codex", "claude", "workbuddy", "grok", "hermes", "agy_cli"),
-    )
-    hook_run.add_argument("--event", required=True)
-    hook_run.add_argument("--compact", action="store_true")
-    hook_run.add_argument(
-        "--config-base64",
-        type=_decode_config_path,
-        dest="hook_config",
-        help=argparse.SUPPRESS,
-    )
 
     host = commands.add_parser("host")
     host_commands = host.add_subparsers(dest="host_command", required=True)
@@ -290,23 +257,45 @@ def _run_installer_command(
         _print({"status": "invalid_source", "message": str(exc)})
         return 1
     _print(payload)
-    return 1 if payload.get("status") in {"error", "manual_review"} else 0
+    failed = payload.get("status") in {"error", "manual_review"} or any(
+        isinstance(part, Mapping) and part.get("status") == "error"
+        for part in (payload.get("sync"), payload.get("watcher"))
+    )
+    return 1 if failed else 0
 
 
-def _run_hook_command(args: argparse.Namespace, config_path: Path) -> int:
-    from keepygaga.hooks.protocol import loads_stdin
+def _configured_root(config_path: Path) -> Path | None:
+    config = _load_command_config(config_path)
+    if config is None:
+        return None
+    if not config.memory.root.strip():
+        _print({"status": "invalid_source", "message": "memory.root is not configured"})
+        return None
+    return Path(config.memory.root).expanduser().resolve()
 
-    payload = loads_stdin(sys.stdin.read())
-    if args.hook == "context":
-        from keepygaga.hooks import context as context_hook
 
-        result = context_hook.run(config_path, args.host, args.event, payload)
-    else:
-        from keepygaga.hooks import route as route_hook
+def _run_sync_command(config_path: Path) -> int:
+    from keepygaga.host_common import HostSetupError
+    from keepygaga.sync import sync_hosts
 
-        result = route_hook.run(args.host, args.event, compact=args.compact)
-    _print(result)
-    return 0
+    try:
+        payload = sync_hosts(config_path)
+    except (HostSetupError, ValueError) as exc:
+        _print({"status": "invalid_source", "message": str(exc)})
+        return 1
+    _print(payload)
+    return 1 if payload["status"] == "error" else 0
+
+
+def _run_check_command(config_path: Path) -> int:
+    from keepygaga.pages import check_memory
+
+    root = _configured_root(config_path)
+    if root is None:
+        return 1
+    payload = check_memory(root)
+    _print(payload)
+    return 1 if payload["status"] == "error" else 0
 
 
 def _load_command_config(config_path: Path):
@@ -327,20 +316,10 @@ def _load_command_config(config_path: Path):
 def _run_memory_command(config_path: Path) -> int:
     from keepygaga.memory_init import initialize_memory_tree
 
-    config = _load_command_config(config_path)
-    if config is None:
+    root = _configured_root(config_path)
+    if root is None:
         return 1
-    if not config.memory.root.strip():
-        _print(
-            {
-                "status": "invalid_source",
-                "message": "memory.root is not configured",
-            }
-        )
-        return 1
-    payload = initialize_memory_tree(
-        Path(config.memory.root).expanduser(), config.memory
-    )
+    payload = initialize_memory_tree(root)
     _print(payload)
     return 0 if payload["status"] in {"applied", "no_op"} else 1
 
@@ -376,7 +355,7 @@ def _run_host_command(args: argparse.Namespace, config_path: Path) -> int:
 
 
 def _demote_host_pythonpath() -> None:
-    """Hooks inherit the host's PYTHONPATH; its packages must not replace this tool's own.
+    """Agents may run sync with their PYTHONPATH; its packages must not replace ours.
 
     Moved behind them rather than dropped, since a host path may also be this tool's own.
     """
@@ -401,11 +380,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "host" and args.host_command in {"setup", "uninstall"}:
         _validate_host_options(args, parser)
-    hook_config = getattr(args, "hook_config", None)
-    selected_config = hook_config or args.config
-    explicit_config = (
-        selected_config.expanduser().resolve() if selected_config else None
-    )
+    explicit_config = args.config.expanduser().resolve() if args.config else None
     from keepygaga.config import resolve_config_path
 
     config_path = resolve_config_path(explicit_config)
@@ -414,15 +389,16 @@ def main(argv: list[str] | None = None) -> int:
         return _run_installer_command(args, parser, config_path)
 
     if args.command == "doctor":
-        from keepygaga.config import PROJECT_ROOT
         from keepygaga.diagnostics import run_doctor
 
-        payload = run_doctor(config_path, project_root=PROJECT_ROOT)
+        payload = run_doctor(config_path)
         _print(payload)
         return 1 if payload["status"] == "error" else 0
 
-    if args.command == "hook" and args.hook_command == "run":
-        return _run_hook_command(args, config_path)
+    if args.command == "sync":
+        return _run_sync_command(config_path)
+    if args.command == "check":
+        return _run_check_command(config_path)
     if args.command == "memory" and args.memory_command == "init":
         return _run_memory_command(config_path)
 

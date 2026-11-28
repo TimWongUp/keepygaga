@@ -7,8 +7,9 @@ from threading import Barrier
 
 import pytest
 
-from keepygaga import host_adapters, installer, launchers
+from keepygaga import installer, launchers, sync, watcher
 from keepygaga.host_common import HostSetupError, HostSetupPartialError
+from tests.conftest import config_for
 
 
 @pytest.fixture
@@ -88,12 +89,13 @@ def test_install_uses_selected_hosts_and_records_observational_state(
     assert memory_root.joinpath("profile.md").exists()
     generated = config_path.read_text(encoding="utf-8")
     assert "[memory.limits]" in generated
-    assert "fixed_page_chars = 2000" in generated
-    assert "lowering never deletes existing pages" in generated
+    assert "block_bytes = 8192" in generated
+    assert result["sync"]["status"] == "no_op"  # type: ignore[index]
+    assert result["watcher"]["status"] in {"applied", "skipped"}  # type: ignore[index]
     assert "stale_hosts" not in result
 
 
-def test_install_removes_sibling_retired_hooks_and_reports_stale_hosts(
+def test_install_removes_sibling_hooks_and_reports_stale_hosts(
     tmp_path: Path, monkeypatch
 ) -> None:
     config_path = tmp_path / "config.toml"
@@ -117,13 +119,13 @@ def test_install_removes_sibling_retired_hooks_and_reports_stale_hosts(
         "_call_host",
         lambda host, action, *_args: (
             calls.append((host, action))
-            or {"status": "applied" if action == "remove_retired_hooks" else "no_op"}
+            or {"status": "applied" if action == "remove_hooks" else "no_op"}
         ),
     )
 
     result = installer.install(config_path, tmp_path / "agents-memory", ["codex"])
 
-    assert calls == [("codex", "setup"), ("claude-code", "remove_retired_hooks")]
+    assert calls == [("codex", "setup"), ("claude-code", "remove_hooks")]
     assert result["sibling_hooks"] == {"claude-code": {"status": "applied"}}
     assert result["stale_hosts"] == ["claude-code"]
     assert result["next_step"] == "run keepygaga repair --yes to reconcile stale_hosts"
@@ -316,23 +318,6 @@ def test_state_writers_serialize_the_final_replace(tmp_path: Path) -> None:
     assert sorted(results) == ["applied", "conflict"]
 
 
-def test_install_records_grok_rules_fallback(tmp_path: Path, monkeypatch) -> None:
-    config_path = tmp_path / "config.toml"
-    memory_root = tmp_path / "memory"
-    monkeypatch.setattr(
-        installer,
-        "_call_host",
-        lambda *_args: {"status": "no_op"},
-    )
-
-    installer.install(config_path, memory_root, ["grok"])
-
-    state = json.loads(installer.state_path(config_path).read_text(encoding="utf-8"))
-    assert state["hosts"]["grok"]["reconciled_version"] == installer.__version__
-    assert state["hosts"]["grok"]["hooks_enabled"] is False
-    assert state["hosts"]["grok"]["hook_protocol_version"] is None
-
-
 def test_status_plan_distinguishes_update_from_initialization(
     tmp_path: Path, monkeypatch, uv_tool_root: Path
 ) -> None:
@@ -370,7 +355,7 @@ def test_status_plan_distinguishes_activate_repair_and_no_op(
     )
     installer.install(config_path, memory_root, ["codex"])
 
-    monkeypatch.setattr(installer, "_contract_status", lambda _host: "current")
+    monkeypatch.setattr(installer, "_block_status", lambda *_args: "current")
     monkeypatch.setattr(installer, "_wiring_status", lambda *_args: "current")
     activate = installer.status(
         config_path,
@@ -383,14 +368,14 @@ def test_status_plan_distinguishes_activate_repair_and_no_op(
         host="codex",
     )
     state = installer._load_state(config_path)
-    state["hosts"]["codex"]["hook_protocol_version"] = 0
+    state["hosts"]["codex"]["contract_version"] = 0
     installer.state_path(config_path).write_text(json.dumps(state), encoding="utf-8")
     stale_projection = installer.status(
         config_path,
         latest_version=installer.__version__,
         host="codex",
     )
-    monkeypatch.setattr(installer, "_contract_status", lambda _host: "drift")
+    monkeypatch.setattr(installer, "_block_status", lambda *_args: "drift")
     repair = installer.status(
         config_path,
         latest_version=installer.__version__,
@@ -420,7 +405,7 @@ def test_status_plan_keeps_unreconciled_sibling_stale(
 
     monkeypatch.setattr(installer, "__version__", "0.8.0")
     installer.install(config_path, memory_root, ["codex"])
-    monkeypatch.setattr(installer, "_contract_status", lambda _host: "current")
+    monkeypatch.setattr(installer, "_block_status", lambda *_args: "current")
     monkeypatch.setattr(installer, "_wiring_status", lambda *_args: "current")
 
     current = installer.status(
@@ -454,8 +439,8 @@ def test_planned_status_reads_only_the_current_host_contract(
     monkeypatch.setattr(installer, "_wiring_status", lambda *_args: "current")
     monkeypatch.setattr(
         installer,
-        "_contract_status",
-        lambda selected: checked.append(selected) or "current",
+        "_block_status",
+        lambda selected, *_args: checked.append(selected) or "current",
     )
 
     result = installer.status(
@@ -525,7 +510,7 @@ def test_status_plan_refuses_generic_channel_even_at_same_version(
     state = installer._load_state(config_path)
     state["install_channel"] = "python-package"
     installer.state_path(config_path).write_text(json.dumps(state), encoding="utf-8")
-    monkeypatch.setattr(installer, "_contract_status", lambda _host: "current")
+    monkeypatch.setattr(installer, "_block_status", lambda *_args: "current")
     monkeypatch.setattr(installer, "_wiring_status", lambda *_args: "current")
 
     result = installer.status(
@@ -560,60 +545,26 @@ def test_status_plan_refuses_invalid_recorded_owner(
     assert result["lifecycle"]["action"] == "manual_review"  # type: ignore[index]
 
 
-def test_contract_status_requires_exact_canonical_block(
-    tmp_path: Path, monkeypatch
+def test_block_status_tracks_rendering_and_conflicts(
+    tmp_path: Path, home: Path, memory_root: Path
 ) -> None:
-    rules = tmp_path / "AGENTS.md"
-    canonical = installer.load_canonical_contract()
-    monkeypatch.setattr(installer, "_rules_path", lambda _host: rules)
-
-    rules.write_text(canonical, encoding="utf-8")
-    assert installer._contract_status("codex") == "current"
-
-    rules.write_text(
-        canonical.replace("# Keepygaga Agent Contract", "# altered"), encoding="utf-8"
-    )
-    assert installer._contract_status("codex") == "drift"
-
-    rules.write_text(
-        canonical.replace(
-            f"KEEPYGAGA:CONTRACT:{installer.CONTRACT_VERSION}",
-            "KEEPYGAGA:CONTRACT:50",
-        ),
-        encoding="utf-8",
-    )
-    assert installer._contract_status("codex") == "drift"
-
-
-def test_contract_status_detects_conflicting_host_candidates(
-    tmp_path: Path, monkeypatch
-) -> None:
-    canonical = installer.load_canonical_contract()
-    codex_home = tmp_path / ".codex"
+    config = config_for(memory_root)
+    codex_home = home / ".codex"
     codex_home.mkdir()
-    (codex_home / "AGENTS.override.md").write_text(canonical, encoding="utf-8")
-    (codex_home / "AGENTS.md").write_text(canonical, encoding="utf-8")
-    monkeypatch.setenv("CODEX_HOME", str(codex_home))
-    assert installer._contract_status("codex") == "conflict"
-
-    monkeypatch.delenv("CODEX_HOME")
-    grok_home = tmp_path / ".grok"
-    grok_home.mkdir()
-    upper = tmp_path / "upper" / "AGENTS.md"
-    title = tmp_path / "title" / "Agents.md"
-    upper.parent.mkdir()
-    title.parent.mkdir()
-    upper.write_text(canonical, encoding="utf-8")
-    title.write_text(canonical, encoding="utf-8")
-    original_iterdir = Path.iterdir
-
-    def fake_iterdir(path: Path):
-        return iter((upper, title)) if path == grok_home else original_iterdir(path)
-
-    monkeypatch.setattr(Path, "iterdir", fake_iterdir)
-    monkeypatch.setattr(host_adapters.os.path, "samefile", lambda *_args: False)
-    monkeypatch.setattr(installer.Path, "home", classmethod(lambda _cls: tmp_path))
-    assert installer._contract_status("grok") == "conflict"
+    assert installer._block_status("codex", config) == "missing"
+    sync.write_rules(
+        codex_home / "AGENTS.md",
+        sync.render_block(config),
+        root=memory_root,
+        backup=False,
+    )
+    assert installer._block_status("codex", config) == "current"
+    (memory_root / "topics" / "new.md").write_text(
+        '---\ndescription: "d"\naliases: []\n---\n', encoding="utf-8"
+    )
+    assert installer._block_status("codex", config) == "stale"
+    (codex_home / "AGENTS.override.md").write_text("override\n", encoding="utf-8")
+    assert installer._block_status("codex", config) == "conflict"
 
 
 @pytest.mark.parametrize("latest_version", [installer.__version__, "99.0.0"])
@@ -626,7 +577,7 @@ def test_status_plan_sends_contract_conflict_to_manual_review(
     monkeypatch.setattr(installer, "_install_source", lambda: "release-wheel")
     monkeypatch.setattr(installer, "_call_host", lambda *_args: {"status": "no_op"})
     installer.install(config_path, memory_root, ["codex"])
-    monkeypatch.setattr(installer, "_contract_status", lambda _host: "conflict")
+    monkeypatch.setattr(installer, "_block_status", lambda *_args: "conflict")
 
     result = installer.status(
         config_path,
@@ -649,7 +600,7 @@ def test_status_plan_checks_contract_conflict_before_unrecorded_activation(
     state = installer._load_state(config_path)
     state["hosts"] = {}
     installer.state_path(config_path).write_text(json.dumps(state), encoding="utf-8")
-    monkeypatch.setattr(installer, "_contract_status", lambda _host: "conflict")
+    monkeypatch.setattr(installer, "_block_status", lambda *_args: "conflict")
 
     result = installer.status(
         config_path,
@@ -737,55 +688,49 @@ def test_first_host_partial_failure_reports_created_config_and_memory(
         raise AssertionError("expected complete partial evidence")
 
 
-def test_status_detects_live_mcp_and_hook_drift_without_writes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, uv_tool_root: Path
+def test_status_detects_legacy_wiring_and_stale_block_without_writes(
+    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch, uv_tool_root: Path
 ) -> None:
-    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: tmp_path))
     monkeypatch.setattr(installer, "_channel", lambda: "uv-tool")
     monkeypatch.setattr(installer, "_install_source", lambda: "release-wheel")
     config_path = tmp_path / "config.toml"
     memory_root = tmp_path / "memory"
     installer.install(config_path, memory_root, ["workbuddy"])
-    home = tmp_path / ".workbuddy"
-    mcp_path = home / "mcp.json"
-    hooks_path = home / "settings.json"
-    original_mcp = mcp_path.read_bytes()
-    original_hooks = hooks_path.read_bytes()
+    mcp_path = home / ".workbuddy" / "mcp.json"
     state_path = installer.state_path(config_path)
     original_state = state_path.read_bytes()
 
-    current = installer.status(
-        config_path, latest_version=installer.__version__, host="workbuddy"
-    )
-    assert current["lifecycle"]["action"] == "no_op"  # type: ignore[index]
-    assert current["hosts"]["workbuddy"]["wiring"] == "current"  # type: ignore[index]
-
-    mcp_path.unlink()
-    missing = installer.status(
-        config_path, latest_version=installer.__version__, host="workbuddy"
-    )
-    assert missing["lifecycle"]["action"] == "repair"  # type: ignore[index]
-    assert not mcp_path.exists()
-    mcp_path.write_bytes(original_mcp)
-
-    hooks = json.loads(original_hooks)
-    hooks["hooks"].pop("UserPromptSubmit")
-    hooks_path.write_text(json.dumps(hooks), encoding="utf-8")
-    drift = installer.status(
-        config_path, latest_version=installer.__version__, host="workbuddy"
-    )
-    assert drift["lifecycle"]["action"] == "repair"  # type: ignore[index]
-    assert json.loads(hooks_path.read_bytes()) == hooks
-
-    hooks_path.write_text("invalid JSON", encoding="utf-8")
-    for latest_version in (installer.__version__, "99.0.0"):
-        conflict = installer.status(
-            config_path, latest_version=latest_version, host="workbuddy"
+    def action() -> object:
+        planned = installer.status(
+            config_path, latest_version=installer.__version__, host="workbuddy"
         )
-        assert conflict["lifecycle"]["action"] == "manual_review"  # type: ignore[index]
-    assert hooks_path.read_text(encoding="utf-8") == "invalid JSON"
+        return planned["lifecycle"]["action"]  # type: ignore[index]
+
+    assert action() == "no_op"
+    mcp_path.write_text(json.dumps({"mcpServers": {"keepygaga": {}}}), encoding="utf-8")
+    assert action() == "repair"
+    assert "keepygaga" in mcp_path.read_text(encoding="utf-8")
+    mcp_path.write_text("invalid JSON", encoding="utf-8")
+    assert action() == "manual_review"
+    mcp_path.unlink()
+    (memory_root / "topics" / "new.md").write_text(
+        '---\ndescription: "d"\naliases: []\n---\n', encoding="utf-8"
+    )
+    assert action() == "repair"
     assert state_path.read_bytes() == original_state
-    assert mcp_path.read_bytes() == original_mcp
+
+
+def test_uninstall_of_last_host_removes_watcher(tmp_path: Path, home: Path) -> None:
+    config_path = tmp_path / "config.toml"
+    installer.install(config_path, tmp_path / "memory", ["workbuddy", "hermes"])
+
+    partial = installer.uninstall(config_path, ["workbuddy"])
+    final = installer.uninstall(config_path, ["hermes"])
+
+    assert partial["watcher"]["status"] == "no_op"  # type: ignore[index]
+    expected = "applied" if watcher.supported() else "skipped"
+    assert final["watcher"]["status"] == expected  # type: ignore[index]
+    assert not watcher.plist_path().exists()
 
 
 @pytest.mark.parametrize("apply", [False, True])
@@ -796,7 +741,7 @@ def test_upgrade_requires_explicit_wheel_replacement(
     result = installer.upgrade(config, apply=apply)
     assert result["status"] == "manual_review"
     assert "uv tool install --force" in str(result["message"])
-    assert not list(tmp_path.iterdir())
+    assert [path.name for path in tmp_path.iterdir()] == ["home"]
 
 
 @pytest.mark.parametrize(
@@ -930,3 +875,17 @@ def test_install_preserves_legacy_state_owned_by_another_config(
     installer.install(config_path, memory_root, ["grok"])
     assert set(installer._load_state(recorded_config)["hosts"]) == {"codex"}
     assert set(installer._load_state(config_path)["hosts"]) == {"grok"}
+
+
+def test_repeated_install_is_no_op_and_keeps_one_watcher(tmp_path: Path) -> None:
+    config_path = tmp_path / "config.toml"
+    memory_root = tmp_path / "memory"
+    first = installer.install(config_path, memory_root, ["hermes"])
+    second = installer.install(config_path, memory_root, ["hermes"])
+
+    assert first["status"] == "applied"
+    assert second["status"] == "no_op", second
+    if watcher.supported():
+        plist = watcher.plist_path().read_bytes()
+        assert str(memory_root.resolve() / "topics").encode() in plist
+        assert b"<integer>300</integer>" in plist

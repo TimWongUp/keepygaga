@@ -41,9 +41,3 @@ def resolve_launcher(name: str) -> Path:
         f"installed Keepygaga launcher {name!r} could not be located; "
         "reinstall the GitHub Release wheel with uv tool install --force PATH_TO_WHEEL"
     )
-
-
-def mcp_command(python: Path | None = None) -> tuple[Path, list[str]]:
-    if python is not None:
-        return python, ["-m", "keepygaga.server"]
-    return resolve_launcher("keepygaga-mcp"), []

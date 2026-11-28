@@ -6,6 +6,7 @@ import importlib
 import json
 import os
 import re
+import subprocess
 import sys
 import tomllib
 from collections.abc import Iterator, Mapping, Sequence
@@ -14,11 +15,10 @@ from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 from typing import Any
 
-from filelock import Timeout
+from filelock import FileLock, Timeout
 
-from keepygaga import __version__
+from keepygaga import __version__, watcher
 from keepygaga.config import (
-    PROJECT_ROOT,
     KeepygagaConfig,
     MemoryLimitsConfig,
     load_config,
@@ -28,16 +28,9 @@ from keepygaga.host_common import (
     HostSetupError,
     HostSetupPartialError,
     atomic_write,
-    load_canonical_contract,
-    parse_managed_block,
 )
-from keepygaga.memory import initialize_memory_tree
-from keepygaga.memory_files import _memory_lock
-from keepygaga.version import (
-    CONTRACT_VERSION,
-    HOOK_PROTOCOL_VERSION,
-    INSTALLER_SCHEMA_VERSION,
-)
+from keepygaga.memory_init import initialize_memory_tree
+from keepygaga.version import CONTRACT_VERSION, INSTALLER_SCHEMA_VERSION
 
 SUPPORTED_HOSTS = (
     "codex",
@@ -124,7 +117,8 @@ def state_path(config_path: Path | None = None) -> Path:
 def _state_guard(config_path: Path) -> Iterator[None]:
     lock_path = state_path(config_path).with_suffix(".lock")
     try:
-        with _memory_lock(lock_path):
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with FileLock(str(lock_path), timeout=30):
             yield
     except Timeout as exc:
         raise HostSetupError(
@@ -138,16 +132,8 @@ def _config_bytes(memory_root: Path) -> bytes:
     return (
         f'[memory]\nroot = "{escaped}"\n\n'
         "[memory.limits]\n"
-        "# Raise for richer profile/preferences; lower to reduce baseline context.\n"
-        f"fixed_page_chars = {limits.fixed_page_chars}\n"
-        "# Raise for fewer, larger routed pages; lower to encourage earlier splitting.\n"
-        f"dynamic_page_chars = {limits.dynamic_page_chars}\n"
-        "# Raise to allow more topic pages; lowering never deletes existing pages.\n"
-        f"topics_pages = {limits.topics_pages}\n"
-        "# Raise to allow more area pages; lowering never deletes existing pages.\n"
-        f"areas_pages = {limits.areas_pages}\n"
-        "# Raise to allow more people pages; lowering never deletes existing pages.\n"
-        f"people_pages = {limits.people_pages}\n"
+        "# Maximum UTF-8 size of the managed block that sync writes into global rules.\n"
+        f"block_bytes = {limits.block_bytes}\n"
     ).encode()
 
 
@@ -251,6 +237,11 @@ def _read_state_file(path: Path) -> tuple[dict[str, Any], bytes | None]:
 
 def _load_state(config_path: Path) -> dict[str, Any]:
     return _read_state_snapshot(config_path)[0]
+
+
+def recorded_hosts(config_path: Path) -> list[str]:
+    raw_hosts = _load_state(config_path).get("hosts", {})
+    return [host for host in raw_hosts if host in SUPPORTED_HOSTS]
 
 
 def _read_install_snapshot(config_path: Path) -> tuple[dict[str, Any], bytes | None]:
@@ -383,14 +374,10 @@ def _write_state(
 def _call_host(
     host: str, action: str, config_path: Path, config: KeepygagaConfig
 ) -> dict[str, object]:
-    if action == "remove_retired_hooks":
-        if host == "codex":
-            from keepygaga.host_setup import remove_retired_codex_hooks
+    if action == "remove_hooks":
+        from keepygaga.host_adapters import remove_hooks
 
-            return remove_retired_codex_hooks(config_path)
-        from keepygaga.host_adapters import remove_retired_hooks
-
-        return remove_retired_hooks(host, config_path)
+        return remove_hooks(host, config_path)
     module_name, setup_name, uninstall_name = _HOST_CALLS[host]
     selected = getattr(
         importlib.import_module(module_name),
@@ -400,27 +387,23 @@ def _call_host(
 
 
 def _host_state(host: str) -> dict[str, object]:
-    hooks = host != "grok"
+    del host
     return {
         "reconciled_version": __version__,
         "contract_version": CONTRACT_VERSION,
-        "hook_protocol_version": HOOK_PROTOCOL_VERSION if hooks else None,
-        "hooks_enabled": hooks,
     }
 
 
-def _remove_sibling_retired_hooks(
+def _remove_sibling_hooks(
     hosts: Sequence[str], config_path: Path, config: KeepygagaConfig
 ) -> dict[str, object]:
-    """Sibling hosts share this runtime, so their retired Hook commands would fail."""
+    """This runtime has no `hook run` command, so sibling Hook commands would fail."""
     results: dict[str, object] = {}
     for host in hosts:
         if host not in SUPPORTED_HOSTS:
             continue
         try:
-            results[host] = _call_host(
-                host, "remove_retired_hooks", config_path, config
-            )
+            results[host] = _call_host(host, "remove_hooks", config_path, config)
         except HostSetupPartialError as exc:
             results[host] = {
                 "status": "partial_commit",
@@ -445,7 +428,7 @@ def install(
     existing_state, state_snapshot = _read_install_snapshot(config_path)
     config_result = ensure_config(config_path, memory_root)
     config = load_config(config_path)
-    initialized = initialize_memory_tree(memory_root, config.memory)
+    initialized = initialize_memory_tree(memory_root)
     if initialized.get("status") not in {"applied", "no_op"}:
         if initialized.get("status") == "partial_commit":
             raise HostSetupPartialError(
@@ -504,19 +487,24 @@ def install(
                     "state": {"status": "failed", "message": str(exc)},
                 },
             ) from exc
-    sibling_hooks = _remove_sibling_retired_hooks(
+    sibling_hooks = _remove_sibling_hooks(
         [host for host in state_hosts if host not in results], config_path, config
     )
+    delivery = _deliver(config_path, memory_root)
     changed = (
         config_result.get("status") == "applied"
         or initialized.get("status") == "applied"
         or any(
             isinstance(value, Mapping)
             and value.get("status") in {"applied", "partial_commit"}
-            for value in (*results.values(), *sibling_hooks.values())
+            for value in (
+                *results.values(),
+                *sibling_hooks.values(),
+                *delivery.values(),
+            )
         )
     )
-    # Removing retired Hooks does not make a sibling current.
+    # Removing Hooks and syncing the block do not make a sibling current.
     stale_hosts = [
         host
         for host, recorded in state_hosts.items()
@@ -528,6 +516,7 @@ def install(
         "config": config_result,
         "memory": initialized,
         "hosts": results,
+        **delivery,
         "state_path": str(state_path(config_path)),
         **({"sibling_hooks": sibling_hooks} if sibling_hooks else {}),
         **(
@@ -539,6 +528,23 @@ def install(
             else {}
         ),
     }
+
+
+def _deliver(config_path: Path, memory_root: Path) -> dict[str, dict[str, object]]:
+    """Sync every recorded host and keep the background watcher in place."""
+    from keepygaga.sync import sync_hosts
+
+    synced: dict[str, object]
+    watched: dict[str, object]
+    try:
+        synced = sync_hosts(config_path)
+    except HostSetupError as exc:
+        synced = {"status": "error", "message": str(exc)}
+    try:
+        watched = watcher.install(config_path, memory_root.resolve())
+    except (HostSetupError, OSError, subprocess.SubprocessError) as exc:
+        watched = {"status": "error", "message": str(exc)}
+    return {"sync": synced, "watcher": watched}
 
 
 def uninstall(config_path: Path, hosts: Sequence[str]) -> dict[str, object]:
@@ -601,16 +607,22 @@ def uninstall(config_path: Path, hosts: Sequence[str]) -> dict[str, object]:
         if config.memory.root.strip()
         else default_memory_root()
     )
+    watched = (
+        watcher.uninstall()
+        if not state_hosts
+        else {"status": "no_op", "reason": "other hosts are still recorded"}
+    )
     return {
         "status": (
             "applied"
             if any(
                 isinstance(value, Mapping) and value.get("status") == "applied"
-                for value in results.values()
+                for value in (*results.values(), watched)
             )
             else "no_op"
         ),
         "hosts": results,
+        "watcher": watched,
         "memory_preserved": str(memory_root.resolve()),
         "config_preserved": str(config_path.resolve()),
     }
@@ -632,61 +644,28 @@ def repair(config_path: Path) -> dict[str, object]:
     )
 
 
-def _rules_path(host: str) -> Path:
-    home = Path.home()
-    if host == "codex":
-        codex_home = (
-            Path(os.environ.get("CODEX_HOME", "")).expanduser()
-            if os.environ.get("CODEX_HOME")
-            else home / ".codex"
-        )
-        resolver = importlib.import_module(
-            "keepygaga.host_setup"
-        ).resolve_codex_agents_path
-        return resolver(codex_home)
-    if host == "claude-code":
-        adapter = importlib.import_module("keepygaga.host_adapters")
-        return adapter._resolve_home(None, ".claude", host, create=False) / "CLAUDE.md"
-    if host == "grok":
-        grok_home = home / ".grok"
-        if not grok_home.exists():
-            return grok_home / "Agents.md"
-        resolver = importlib.import_module(
-            "keepygaga.host_adapters"
-        ).resolve_grok_rules_path
-        return resolver(grok_home)
-    return {
-        "workbuddy": home / ".workbuddy" / "CODEBUDDY.md",
-        "hermes": home / ".hermes" / "SOUL.md",
-        "antigravity": home / ".gemini" / "AGENTS.md",
-    }[host]
+def _memory_root(config: KeepygagaConfig) -> Path:
+    return Path(config.memory.root).expanduser().resolve()
 
 
-def _contract_status(host: str) -> str:
+def _block_status(host: str, config: KeepygagaConfig) -> str:
+    from keepygaga.host_adapters import host_rules_path
+    from keepygaga.sync import block_status, render_block
+
     try:
-        path = _rules_path(host)
-        if not path.exists():
+        path = host_rules_path(host)
+        if path is None:
             return "missing"
-        text = path.read_text(encoding="utf-8")
-        block = parse_managed_block(text, source=str(path))
-        canonical = load_canonical_contract()
-    except (HostSetupError, OSError, UnicodeError):
+        return block_status(path, render_block(config), root=_memory_root(config))
+    except (HostSetupError, OSError, UnicodeError, ValueError):
         return "conflict"
-    if block is None:
-        return "missing"
-    return "current" if block.text == canonical else "drift"
 
 
-def _wiring_status(host: str, config_path: Path) -> str:
+def _wiring_status(host: str, config_path: Path, config: KeepygagaConfig) -> str:
+    from keepygaga.host_adapters import host_wiring_current
+
     try:
-        if host == "codex":
-            from keepygaga.host_setup import codex_wiring_current
-
-            current = codex_wiring_current(config_path)
-        else:
-            from keepygaga.host_adapters import host_wiring_current
-
-            current = host_wiring_current(host, config_path)
+        current = host_wiring_current(host, config_path, _memory_root(config))
     except (RuntimeError, OSError, ValueError):
         return "conflict"
     return "current" if current else "drift"
@@ -786,6 +765,21 @@ def _memory_source_status(doctor: Mapping[str, object]) -> object:
     return details.get("source_status") if isinstance(details, Mapping) else None
 
 
+def _host_drift(host_status: Mapping[str, object]) -> tuple[str, str] | None:
+    block = host_status["block"]
+    if block != "current":
+        return "repair", f"the current host managed block is {block}"
+    wiring = host_status["wiring"]
+    if wiring != "current":
+        return (
+            "manual_review" if wiring == "conflict" else "repair",
+            f"the current host legacy cleanup or Memory Root access is {wiring}",
+        )
+    if host_status.get("watcher") not in {"current", "unsupported"}:
+        return "repair", "the background sync LaunchAgent is not current"
+    return None
+
+
 def _configured_lifecycle(
     config_path: Path,
     config: KeepygagaConfig,
@@ -813,29 +807,21 @@ def _configured_lifecycle(
             "manual_review",
             "Doctor found an error that must be resolved before changing the installation",
         )
-    contract = host_status["contract"]
-    if contract == "conflict":
+    block = host_status["block"]
+    if block == "conflict":
         return _lifecycle_result(
             base,
             "manual_review",
-            "the current host Agent Contract has conflicting ownership markers",
+            "the current host managed block has conflicting ownership markers",
         )
     if host not in hosts:
         return _lifecycle_result(
             base, "activate", "the current host is not recorded as active"
         )
     host_state = hosts[host]
-    if contract != "current":
-        return _lifecycle_result(
-            base, "repair", f"the current host Agent Contract is {contract}"
-        )
-    wiring = host_status["wiring"]
-    if wiring != "current":
-        return _lifecycle_result(
-            base,
-            "manual_review" if wiring == "conflict" else "repair",
-            f"the current host MCP or Hook wiring is {wiring}",
-        )
+    drift = _host_drift(host_status)
+    if drift is not None:
+        return _lifecycle_result(base, *drift)
     expected_host_state = _host_state(host)
     if any(host_state.get(key) != value for key, value in expected_host_state.items()):
         return _lifecycle_result(
@@ -902,20 +888,27 @@ def status(
     raw_hosts = state.get("hosts", {})
     hosts = list(raw_hosts) if isinstance(raw_hosts, Mapping) else []
     checked_hosts = hosts if host is None else [host]
+    ready = bool(config.memory.root.strip()) and _memory_root(config).is_dir()
+    watcher_state = (
+        watcher.status(config_path, _memory_root(config)) if ready else "unchecked"
+    )
     host_statuses = {
         selected: {
             "recorded": selected in hosts,
-            "contract": (contract := _contract_status(selected)),
+            "block": (
+                block := _block_status(selected, config) if ready else "unchecked"
+            ),
             "wiring": (
-                _wiring_status(selected, config_path)
-                if selected in hosts and contract == "current"
+                _wiring_status(selected, config_path, config)
+                if selected in hosts and block == "current"
                 else "unchecked"
             ),
+            "watcher": watcher_state,
             "live_verified": False,
         }
         for selected in checked_hosts
     }
-    doctor = run_doctor(config_path, project_root=PROJECT_ROOT)
+    doctor = run_doctor(config_path)
     payload: dict[str, object] = {
         "status": "ok" if doctor.get("status") != "error" else "error",
         "application_version": __version__,
@@ -928,6 +921,7 @@ def status(
         "memory_limits": config.memory.limits.as_dict(),
         "limits_source": config.limits_source,
         "doctor": doctor.get("status"),
+        "watcher": watcher_state,
         "hosts": {
             selected: snapshot
             for selected, snapshot in host_statuses.items()

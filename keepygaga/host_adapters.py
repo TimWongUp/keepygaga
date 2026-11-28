@@ -1,24 +1,29 @@
+"""Claude Code, WorkBuddy, Antigravity CLI, Grok, and Hermes host adapters.
+
+Setup writes the managed block into the host's global rules and grants Memory Root
+access where the host has a verified setting. Setup, repair, and uninstall also remove
+the `keepygaga` MCP registration and Keepygaga-owned Hooks left by earlier releases,
+without touching any other MCP server, Hook, or rules text.
+"""
+
 from __future__ import annotations
 
 import json
 import os
 import shutil
 import subprocess
-import sys
-from collections.abc import Callable, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Mapping, MutableMapping
 from copy import deepcopy
 from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any
 
 from filelock import FileLock
 from filelock import Timeout as FileLockTimeout
 
 from keepygaga import __version__
 from keepygaga.config import KeepygagaConfig
-from keepygaga.hooks.fragments import build_fragment, retired_hooks_fragment
-from keepygaga.hooks.merge import merge_hook_fragment
 from keepygaga.host_common import (
     DuplicateJsonKeyError,
     HostSetupError,
@@ -27,23 +32,32 @@ from keepygaga.host_common import (
     ensure_regular_target,
     exclusive_backup,
     json_result,
-    load_canonical_contract,
     load_legacy_contract,
-    merge_managed_contract,
     parse_managed_block,
-    probe_keepygaga_python,
+    read_utf8,
     remove_managed_contract,
     run_captured,
     unique_json_object,
     validate_host_source,
 )
-from keepygaga.launchers import resolve_launcher
+from keepygaga.host_setup import (
+    codex_home_path,
+    codex_wiring_current,
+    hook_launcher,
+    remove_codex_hooks,
+    resolve_codex_agents_path,
+)
+from keepygaga.legacy_hooks import strip_fragment, strip_owned_hooks
+from keepygaga.sync import Rendering, planned_rules, render_block, write_rules
 
-_atomic_write = atomic_write
-_ensure_regular_target = ensure_regular_target
-_exclusive_backup = exclusive_backup
-_json_result = json_result
-_probe_keepygaga_python = probe_keepygaga_python
+SUPPORTED_HOSTS = (
+    "codex",
+    "claude-code",
+    "workbuddy",
+    "grok",
+    "hermes",
+    "antigravity",
+)
 
 
 def _yaml_runtime() -> Any:
@@ -58,20 +72,27 @@ def _yaml_runtime() -> Any:
 class FilePlan:
     path: Path
     original: bytes | None
-    content: bytes
+    content: bytes | None
+
+    @property
+    def changed(self) -> bool:
+        return self.content is not None and self.content != self.original
 
 
-@dataclass(frozen=True)
-class McpInvocation:
-    command: Path
-    args: tuple[str, ...]
+def _ensure_plain_directory(path: Path, label: str) -> None:
+    try:
+        if path.is_symlink() or path.is_junction():
+            raise HostSetupError(f"{label} must not be a link: {path}")
+        if path.exists() and not path.is_dir():
+            raise HostSetupError(f"{label} is not a directory: {path}")
+    except OSError as exc:
+        raise HostSetupError(f"{label} could not be inspected: {path}") from exc
 
 
-@dataclass(frozen=True)
-class ExistingJsonMcpPlan:
-    path: Path
-    original: bytes | None
-    update: FilePlan | None
+def _workbuddy_legacy_mcp_path(home: Path) -> Path:
+    legacy_home = home.parent / ".codebuddy"
+    _ensure_plain_directory(legacy_home, "workbuddy legacy home")
+    return legacy_home / ".mcp.json"
 
 
 @dataclass(frozen=True)
@@ -82,48 +103,9 @@ class JsonHostSpec:
     mcp_path: Callable[[Path], Path]
     hook_relative: Path
     hook_fragment: str
-    mcp_fields: Mapping[str, object]
     legacy_mcp_path: Callable[[Path], Path] | None = None
-
-
-@dataclass(frozen=True)
-class GrokMcpPlan:
-    binary: Path
-    home: Path
-    config_path: Path
-    config_original: bytes | None
-    invocation: McpInvocation
-    desired_env: dict[str, str]
-    needs_update: bool
-
-
-@dataclass(frozen=True)
-class HermesConfigPlan:
-    file: FilePlan
-    mcp_changed: bool
-    hooks_changed: bool
-
-
-def _ensure_workbuddy_legacy_home(legacy_home: Path) -> None:
-    try:
-        if legacy_home.is_symlink() or legacy_home.is_junction():
-            raise HostSetupError(
-                f"workbuddy legacy home must not be a link: {legacy_home}"
-            )
-        if legacy_home.exists() and not legacy_home.is_dir():
-            raise HostSetupError(
-                f"workbuddy legacy home is not a directory: {legacy_home}"
-            )
-    except OSError as exc:
-        raise HostSetupError(
-            f"workbuddy legacy home could not be inspected: {legacy_home}"
-        ) from exc
-
-
-def _workbuddy_legacy_mcp_path(home: Path) -> Path:
-    legacy_home = home.parent / ".codebuddy"
-    _ensure_workbuddy_legacy_home(legacy_home)
-    return legacy_home / ".mcp.json"
+    # Settings key verified for granting a directory; None when unverified.
+    grants_access: bool = False
 
 
 CLAUDE_CODE = JsonHostSpec(
@@ -135,7 +117,7 @@ CLAUDE_CODE = JsonHostSpec(
     ),
     hook_relative=Path("settings.json"),
     hook_fragment="claude",
-    mcp_fields={"type": "stdio"},
+    grants_access=True,
 )
 
 WORKBUDDY = JsonHostSpec(
@@ -145,7 +127,6 @@ WORKBUDDY = JsonHostSpec(
     mcp_path=lambda home: home / "mcp.json",
     hook_relative=Path("settings.json"),
     hook_fragment="workbuddy",
-    mcp_fields={"type": "stdio"},
     legacy_mcp_path=_workbuddy_legacy_mcp_path,
 )
 
@@ -156,11 +137,14 @@ ANTIGRAVITY = JsonHostSpec(
     mcp_path=lambda home: home / "config" / "mcp_config.json",
     hook_relative=Path("config/hooks.json"),
     hook_fragment="antigravity",
-    mcp_fields={},
 )
 
-
-_validated_source = validate_host_source
+JSON_HOSTS = {spec.host: spec for spec in (CLAUDE_CODE, WORKBUDDY, ANTIGRAVITY)}
+_DEFAULT_HOMES = {
+    **{spec.host: spec.default_home for spec in JSON_HOSTS.values()},
+    "grok": ".grok",
+    "hermes": ".hermes",
+}
 
 
 def _resolve_home(
@@ -188,26 +172,8 @@ def _resolve_home(
     return home
 
 
-def _select_python(python: Path | None) -> Path:
-    selected = Path(os.path.abspath((python or Path(sys.executable)).expanduser()))
-    if not selected.is_file():
-        raise HostSetupError(f"Keepygaga Python does not exist: {selected}")
-    _probe_keepygaga_python(selected)
-    return selected
-
-
-def _select_mcp_invocation(python: Path | None) -> McpInvocation:
-    if python is not None:
-        selected_python = _select_python(python)
-        return McpInvocation(selected_python, ("-m", "keepygaga.server"))
-    try:
-        return McpInvocation(resolve_launcher("keepygaga-mcp"), ())
-    except RuntimeError as exc:
-        raise HostSetupError(str(exc)) from exc
-
-
 def _load_json_object(path: Path) -> tuple[bytes | None, dict[str, Any]]:
-    _ensure_regular_target(path)
+    ensure_regular_target(path)
     if not path.exists():
         return None, {}
     try:
@@ -233,7 +199,7 @@ def _json_bytes(value: Mapping[str, Any]) -> bytes:
 def _load_yaml_object(path: Path) -> tuple[bytes | None, dict[str, Any]]:
     from ruamel.yaml.error import YAMLError
 
-    _ensure_regular_target(path)
+    ensure_regular_target(path)
     if not path.exists():
         return None, {}
     try:
@@ -262,446 +228,286 @@ def _plain_data(value: Any) -> Any:
     return value
 
 
-def _apply_file(plan: FilePlan) -> dict[str, object]:
-    status, backup = _atomic_write(
-        plan.path, plan.content, expected_original=plan.original
+def _absent(path: Path, kind: str) -> dict[str, object]:
+    return json_result("no_op", path=str(path), reason=f"{kind} was not found")
+
+
+def _apply(plan: FilePlan, kind: str) -> dict[str, object]:
+    if not plan.changed:
+        if plan.original is None:
+            return _absent(plan.path, kind)
+        return json_result("no_op", path=str(plan.path))
+    status, backup = atomic_write(
+        plan.path, plan.content or b"", expected_original=plan.original
     )
-    return _json_result(status, path=str(plan.path), backup=backup)
+    return json_result(status, path=str(plan.path), backup=backup)
 
 
-def _prepare_rules(path: Path) -> FilePlan:
-    _ensure_regular_target(path)
-    try:
-        original = path.read_bytes() if path.exists() else None
-    except OSError as exc:
-        raise HostSetupError(f"global rules could not be read: {path}") from exc
-    try:
-        existing = original.decode("utf-8") if original is not None else ""
-    except UnicodeError as exc:
-        raise HostSetupError(f"global rules are not valid UTF-8: {path}") from exc
-    merged = merge_managed_contract(
-        existing,
-        load_canonical_contract(),
-        source=str(path),
-        legacy=load_legacy_contract(),
+def _hook_fragment(host: str, config_path: Path) -> dict[str, Any]:
+    return strip_fragment(
+        host, launcher=hook_launcher(), config_path=config_path.resolve()
     )
-    return FilePlan(path, original, merged.encode("utf-8"))
 
 
-def _updated_mcp_entry(
-    current: object,
-    *,
-    invocation: McpInvocation,
-    config_path: Path,
-    fixed_fields: Mapping[str, object],
-) -> dict[str, Any]:
-    if current is None:
-        entry: dict[str, Any] = {}
-    elif isinstance(current, Mapping):
-        entry = {key: current[key] for key in ("print",) if key in current}
-    else:
-        raise HostSetupError("existing Keepygaga MCP registration must be an object")
-    raw_environment = current.get("env", {}) if isinstance(current, Mapping) else {}
-    if not isinstance(raw_environment, Mapping) or not all(
-        isinstance(key, str) and isinstance(value, str)
-        for key, value in raw_environment.items()
-    ):
-        raise HostSetupError("existing Keepygaga MCP environment is invalid")
-    supported_environment = {"KEEPYGAGA_CONFIG", "KEEPYGAGA_WRITER"}
-    environment = {
-        key: value
-        for key, value in raw_environment.items()
-        if key in supported_environment
-    }
-    environment["KEEPYGAGA_CONFIG"] = str(config_path.resolve())
-    entry.update(fixed_fields)
-    entry.update(
-        {
-            "command": str(invocation.command),
-            "args": list(invocation.args),
-            "env": environment,
-        }
-    )
-    return entry
-
-
-def _prepare_json_mcp(
-    path: Path,
-    *,
-    invocation: McpInvocation,
-    config_path: Path,
-    fixed_fields: Mapping[str, object],
-) -> FilePlan:
-    original, loaded = _load_json_object(path)
+def _without_keepygaga_mcp(loaded: dict[str, Any], path: Path) -> dict[str, Any]:
+    merged = dict(loaded)
     servers = loaded.get("mcpServers")
-    if servers is None:
-        server_map: dict[str, Any] = {}
-    elif isinstance(servers, Mapping):
-        server_map = dict(servers)
-    else:
+    if servers is not None and not isinstance(servers, Mapping):
         raise HostSetupError(f"mcpServers must be an object: {path}")
-    matching_keys = [
-        key
-        for key in server_map
-        if isinstance(key, str) and key.casefold() == "keepygaga"
-    ]
-    if len(matching_keys) > 1:
-        raise HostSetupError(
-            f"multiple case-insensitive Keepygaga MCP registrations: {path}"
-        )
-    current_key = matching_keys[0] if matching_keys else "keepygaga"
-    server_map["keepygaga"] = _updated_mcp_entry(
-        server_map.get(current_key),
-        invocation=invocation,
-        config_path=config_path,
-        fixed_fields=fixed_fields,
-    )
-    if current_key != "keepygaga":
-        server_map.pop(current_key)
-    merged = {**loaded, "mcpServers": server_map}
-    content = _json_bytes(merged)
-    if merged == loaded and original is not None:
-        content = original
-    return FilePlan(path, original, content)
+    if isinstance(servers, Mapping):
+        matching = [
+            key
+            for key in servers
+            if isinstance(key, str) and key.casefold() == "keepygaga"
+        ]
+        if len(matching) > 1:
+            raise HostSetupError(
+                f"multiple case-insensitive Keepygaga MCP registrations: {path}"
+            )
+        if matching:
+            merged["mcpServers"] = {
+                key: value for key, value in servers.items() if key != matching[0]
+            }
+    disabled = loaded.get("disabledMcpServers")
+    if disabled is not None:
+        if not isinstance(disabled, list) or not all(
+            isinstance(key, str) for key in disabled
+        ):
+            raise HostSetupError(f"disabledMcpServers must be a string list: {path}")
+        kept = [key for key in disabled if key.casefold() != "keepygaga"]
+        if kept != disabled:
+            merged["disabledMcpServers"] = kept
+    return merged
 
 
-def _prepare_existing_json_mcp(
-    path: Path,
-    *,
-    invocation: McpInvocation,
-    config_path: Path,
-    fixed_fields: Mapping[str, object],
-) -> ExistingJsonMcpPlan:
+def _mcp_removal_plan(path: Path) -> FilePlan:
     original, loaded = _load_json_object(path)
-    if original is None:
-        return ExistingJsonMcpPlan(path, None, None)
-    servers = loaded.get("mcpServers")
-    if servers is None:
-        return ExistingJsonMcpPlan(path, original, None)
-    if not isinstance(servers, Mapping):
-        raise HostSetupError(f"mcpServers must be an object: {path}")
-    server_map = dict(servers)
-    matching_keys = [
-        key
-        for key in server_map
-        if isinstance(key, str) and key.casefold() == "keepygaga"
-    ]
-    if not matching_keys:
-        return ExistingJsonMcpPlan(path, original, None)
-    if len(matching_keys) != 1:
-        raise HostSetupError(
-            f"multiple case-insensitive Keepygaga MCP registrations: {path}"
-        )
-    current_key = matching_keys[0]
-    server_map["keepygaga"] = _legacy_mcp_entry(
-        server_map[current_key],
-        invocation=invocation,
-        config_path=config_path,
-        fixed_fields=fixed_fields,
-    )
-    if current_key != "keepygaga":
-        server_map.pop(current_key)
-    merged = {**loaded, "mcpServers": server_map}
-    normalized_disabled = _normalized_disabled_servers(loaded, path)
-    if normalized_disabled is not None:
-        merged["disabledMcpServers"] = normalized_disabled
-    content = _json_bytes(merged)
-    if merged == loaded and original is not None:
-        content = original
-    return ExistingJsonMcpPlan(path, original, FilePlan(path, original, content))
+    merged = _without_keepygaga_mcp(loaded, path)
+    return FilePlan(path, original, None if merged == loaded else _json_bytes(merged))
 
 
-def _legacy_mcp_entry(
-    current: object,
-    *,
-    invocation: McpInvocation,
-    config_path: Path,
-    fixed_fields: Mapping[str, object],
-) -> dict[str, object]:
-    updated = _updated_mcp_entry(
-        current,
-        invocation=invocation,
-        config_path=config_path,
-        fixed_fields=fixed_fields,
-    )
-    raw_environment = updated["env"]
-    assert isinstance(raw_environment, dict)
-    environment = {"KEEPYGAGA_CONFIG": raw_environment["KEEPYGAGA_CONFIG"]}
-    writer = raw_environment.get("KEEPYGAGA_WRITER")
-    if isinstance(writer, str):
-        environment["KEEPYGAGA_WRITER"] = writer
-    updated["env"] = environment
-    updated["args"] = ["-I", "-m", "keepygaga.server"] if invocation.args else []
-    updated.pop("cwd", None)
-    return updated
-
-
-def _normalized_disabled_servers(
-    loaded: Mapping[str, Any], path: Path
-) -> list[str] | None:
-    disabled_servers = loaded.get("disabledMcpServers")
-    if disabled_servers is None:
-        return None
-    if not isinstance(disabled_servers, list) or not all(
-        isinstance(key, str) for key in disabled_servers
-    ):
-        raise HostSetupError(f"disabledMcpServers must be a string list: {path}")
-    normalized: list[str] = []
-    for key in disabled_servers:
-        canonical = "keepygaga" if key.casefold() == "keepygaga" else key
-        if canonical not in normalized:
-            normalized.append(canonical)
-    return normalized
-
-
-def _apply_existing_json_mcp(plan: ExistingJsonMcpPlan) -> dict[str, object]:
-    _ensure_workbuddy_legacy_home(plan.path.parent)
-    _ensure_regular_target(plan.path)
-    try:
-        live = plan.path.read_bytes() if plan.path.exists() else None
-    except OSError as exc:
-        raise HostSetupError(f"host config could not be read: {plan.path}") from exc
-    if live != plan.original:
-        raise HostSetupError(f"write conflict while updating {plan.path}")
-    if plan.update is None:
-        return _json_result(
-            "skipped",
-            path=str(plan.path),
-            reason="legacy Keepygaga registration was not found",
-        )
-    return _apply_file(plan.update)
-
-
-def _hook_fragment(
-    host: str, config_path: Path, *, enabled: bool = True
-) -> dict[str, Any]:
-    try:
-        launcher = resolve_launcher("keepygaga")
-    except RuntimeError as exc:
-        raise HostSetupError(str(exc)) from exc
-    return build_fragment(
-        host, launcher=launcher, config_path=config_path.resolve(), enabled=enabled
-    )
-
-
-def host_wiring_current(host: str, config_path: Path) -> bool:
-    """Compare live wiring with the same read-only plans used by setup."""
-    if host == "grok":
-        return _grok_wiring_current(config_path)
-    if host == "hermes":
-        home = _resolve_home(None, ".hermes", host, create=False)
-        plan = _prepare_hermes_config(
-            home / "config.yaml",
-            invocation=_select_mcp_invocation(None),
-            config_path=config_path,
-            hook_selection=_hook_fragment("hermes", config_path),
-        )
-        return not plan.mcp_changed and not plan.hooks_changed
-    spec = {item.host: item for item in (CLAUDE_CODE, WORKBUDDY, ANTIGRAVITY)}[host]
-    home = _resolve_home(None, spec.default_home, host, create=False)
-    invocation = _select_mcp_invocation(None)
-    mcp = _prepare_json_mcp(
-        spec.mcp_path(home),
-        invocation=invocation,
-        config_path=config_path,
-        fixed_fields=spec.mcp_fields,
-    )
-    hooks = _prepare_json_hooks(
-        home / spec.hook_relative, _hook_fragment(spec.hook_fragment, config_path)
-    )
-    plans = [mcp, hooks]
-    if spec.legacy_mcp_path is not None:
-        legacy = _prepare_existing_json_mcp(
-            spec.legacy_mcp_path(home),
-            invocation=invocation,
-            config_path=config_path,
-            fixed_fields=spec.mcp_fields,
-        )
-        if legacy.update is not None:
-            plans.append(legacy.update)
-    return all(plan.original == plan.content for plan in plans)
-
-
-def _grok_wiring_current(config_path: Path) -> bool:
-    home = _resolve_home(None, ".grok", "grok", create=False)
-    if not home.is_dir():
+def _covered(root: Path, directories: object) -> bool:
+    if not isinstance(directories, list):
         return False
-    mcp = _prepare_grok_mcp(
-        home, config_path, invocation=_select_mcp_invocation(None), grok_binary=None
-    )
-    fragment = _hook_fragment("grok", config_path, enabled=False)
-    hooks = [
-        _prepare_json_hooks_removal(home / "hooks" / name, fragment)
-        for name in ("keepygaga.json", "agent-hook-runtime.json")
-    ]
-    return not mcp.needs_update and all(
-        plan is None or plan.original == plan.content for plan in hooks
-    )
+    for item in directories:
+        if isinstance(item, str):
+            candidate = Path(item).expanduser()
+            if candidate.is_absolute() and root.is_relative_to(candidate.resolve()):
+                return True
+    return False
 
 
-def _prepare_json_hooks(path: Path, selection: dict[str, Any]) -> FilePlan:
+def _with_claude_access(settings: dict[str, Any], root: Path, path: Path) -> None:
+    """Grant Memory Root via `permissions.additionalDirectories` unless covered."""
+    permissions = settings.setdefault("permissions", {})
+    if not isinstance(permissions, dict):
+        raise HostSetupError(f"permissions must be an object: {path}")
+    directories = permissions.get("additionalDirectories", [])
+    if not isinstance(directories, list):
+        raise HostSetupError(
+            f"permissions.additionalDirectories must be a list: {path}"
+        )
+    if not _covered(root, directories):
+        permissions["additionalDirectories"] = [*directories, str(root)]
+
+
+def _settings_plan(
+    spec: JsonHostSpec, home: Path, config_path: Path, root: Path | None
+) -> FilePlan:
+    path = home / spec.hook_relative
     original, existing = _load_json_object(path)
     try:
-        merged = merge_hook_fragment(existing, selection)
+        merged = strip_owned_hooks(
+            existing, _hook_fragment(spec.hook_fragment, config_path)
+        )
     except Exception as exc:
         raise HostSetupError(f"Keepygaga rejected host hooks: {exc}") from exc
-    content = _json_bytes(merged)
-    if merged == existing and original is not None:
-        content = original
-    return FilePlan(path, original, content)
+    if root is not None and spec.grants_access:
+        _with_claude_access(merged, root, path)
+    return FilePlan(path, original, None if merged == existing else _json_bytes(merged))
 
 
-def _apply_hooks(host_plan: FilePlan) -> dict[str, object]:
-    host = _apply_file(host_plan)
-    return _json_result(str(host["status"]), host_config=host)
+def _rules_removal(path: Path) -> dict[str, object]:
+    ensure_regular_target(path)
+    if not path.exists():
+        return _absent(path, "global rules file")
+    try:
+        original = path.read_bytes()
+        existing = original.decode("utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise HostSetupError(f"global rules could not be read: {path}") from exc
+    removed = remove_managed_contract(
+        existing, source=str(path), legacy=load_legacy_contract()
+    )
+    status, backup = atomic_write(
+        path, removed.encode("utf-8"), expected_original=original
+    )
+    return json_result(status, path=str(path), backup=backup)
 
 
-def _has_applied_component(components: Mapping[str, object]) -> bool:
-    return any(
+def _run_steps(
+    steps: list[tuple[str, Callable[[], dict[str, object]]]],
+) -> dict[str, object]:
+    components: dict[str, object] = {}
+    for name, step in steps:
+        try:
+            components[name] = step()
+        except HostSetupPartialError as exc:
+            components.update(exc.components)
+            raise HostSetupPartialError(str(exc), components) from exc
+        except Exception as exc:
+            if _overall(components) == "applied":
+                raise HostSetupPartialError(str(exc), components) from exc
+            if isinstance(exc, HostSetupError):
+                raise
+            raise HostSetupError(str(exc)) from exc
+    return components
+
+
+def _overall(components: Mapping[str, object]) -> str:
+    applied = any(
         isinstance(value, Mapping) and value.get("status") == "applied"
         for value in components.values()
     )
+    return "applied" if applied else "no_op"
 
 
-def _component_status(components: Mapping[str, object]) -> str:
-    return "applied" if _has_applied_component(components) else "no_op"
-
-
-def _raise_component_failure(exc: Exception, components: dict[str, object]) -> NoReturn:
-    if isinstance(exc, HostSetupPartialError):
-        components.update(exc.components)
-        raise HostSetupPartialError(str(exc), components) from exc
-    if _has_applied_component(components):
-        raise HostSetupPartialError(str(exc), components) from exc
-    if isinstance(exc, HostSetupError):
-        raise exc
-    raise HostSetupError(str(exc)) from exc
-
-
-def _run_components(
-    *,
-    host: str,
-    doctor: Mapping[str, object],
-    mcp_plan: FilePlan,
-    rules_plan: FilePlan,
-    hooks_plan: FilePlan,
-    legacy_mcp_plan: ExistingJsonMcpPlan | None = None,
+def _locked(
+    home: Path, label: str, action: Callable[[], dict[str, object]]
 ) -> dict[str, object]:
-    components: dict[str, object] = {}
-    try:
-        components["mcp"] = _apply_file(mcp_plan)
-        if legacy_mcp_plan is not None:
-            components["legacy_mcp"] = _apply_existing_json_mcp(legacy_mcp_plan)
-        components["rules"] = _apply_file(rules_plan)
-        components["hooks"] = _apply_hooks(hooks_plan)
-    except Exception as exc:
-        _raise_component_failure(exc, components)
-    return _json_result(
-        _component_status(components),
-        host=host,
-        version=__version__,
-        doctor=doctor.get("status", "unknown"),
-        **components,
-        restart_required=True,
-    )
-
-
-def _setup_json_host(
-    spec: JsonHostSpec,
-    config_path: Path,
-    config: KeepygagaConfig,
-    *,
-    host_home: Path | None,
-    python: Path | None,
-) -> dict[str, object]:
-    _memory_root, doctor = _validated_source(config_path, config)
-    home = _resolve_home(host_home, spec.default_home, spec.host)
-    invocation = _select_mcp_invocation(python)
+    if not home.exists():
+        return action()
     lock = FileLock(str(home / ".keepygaga-host-setup.lock"), timeout=30)
     try:
         lock.acquire()
     except (FileLockTimeout, OSError) as exc:
         raise HostSetupError(
-            f"{spec.host} setup lock could not be acquired: {exc}"
+            f"{label} setup lock could not be acquired: {exc}"
         ) from exc
     try:
-        selection = _hook_fragment(spec.hook_fragment, config_path)
-        mcp = _prepare_json_mcp(
-            spec.mcp_path(home),
-            invocation=invocation,
-            config_path=config_path,
-            fixed_fields=spec.mcp_fields,
-        )
-        legacy_mcp = (
-            _prepare_existing_json_mcp(
-                spec.legacy_mcp_path(home),
-                invocation=invocation,
-                config_path=config_path,
-                fixed_fields=spec.mcp_fields,
-            )
-            if spec.legacy_mcp_path is not None
-            else None
-        )
-        rules = _prepare_rules(home / spec.rules_relative)
-        hooks = _prepare_json_hooks(home / spec.hook_relative, selection)
-        return _run_components(
-            host=spec.host,
-            doctor=doctor,
-            mcp_plan=mcp,
-            rules_plan=rules,
-            hooks_plan=hooks,
-            legacy_mcp_plan=legacy_mcp,
-        )
+        return action()
     finally:
         lock.release()
 
 
-def setup_claude_code_host(
+def _result(host: str, components: Mapping[str, object]) -> dict[str, object]:
+    return json_result(
+        _overall(components),
+        host=host,
+        version=__version__,
+        **components,
+        restart_required=True,
+    )
+
+
+@dataclass(frozen=True)
+class Target:
+    """What setup writes; None for uninstall."""
+
+    rendering: Rendering
+    root: Path
+
+
+def _rules_step(path: Path, target: Target | None) -> Callable[[], dict[str, object]]:
+    """Validate the rules file now so a corrupt block fails before any write."""
+    if target is None:
+        if path.exists():
+            remove_managed_contract(
+                read_utf8(path), source=str(path), legacy=load_legacy_contract()
+            )
+        return lambda: _rules_removal(path)
+    planned_rules(path, target.rendering, root=target.root)
+    return lambda: write_rules(path, target.rendering, root=target.root, backup=True)
+
+
+def _json_host(
+    spec: JsonHostSpec,
+    config_path: Path,
+    home: Path,
+    target: Target | None,
+) -> dict[str, object]:
+    def run() -> dict[str, object]:
+        mcp_path = spec.mcp_path(home)
+        mcp = _mcp_removal_plan(mcp_path)
+        legacy = (
+            _mcp_removal_plan(spec.legacy_mcp_path(home))
+            if spec.legacy_mcp_path is not None
+            else None
+        )
+        settings = _settings_plan(
+            spec, home, config_path, target.root if target else None
+        )
+        rules_path = home / spec.rules_relative
+        steps: list[tuple[str, Callable[[], dict[str, object]]]] = [
+            ("mcp", lambda: _apply(mcp, "MCP config")),
+        ]
+        if legacy is not None:
+            steps.append(("legacy_mcp", lambda: _apply(legacy, "legacy MCP config")))
+        steps.append(("rules", _rules_step(rules_path, target)))
+        steps.append(("settings", lambda: _apply(settings, "settings file")))
+        return _run_steps(steps)
+
+    return _result(spec.host, _locked(home, spec.host, run))
+
+
+def _setup_json(
+    spec: JsonHostSpec,
     config_path: Path,
     config: KeepygagaConfig,
-    *,
-    host_home: Path | None = None,
-    python: Path | None = None,
+    host_home: Path | None,
 ) -> dict[str, object]:
-    return _setup_json_host(
-        CLAUDE_CODE,
-        config_path,
-        config,
-        host_home=host_home,
-        python=python,
-    )
+    root = validate_host_source(config_path, config)
+    home = _resolve_home(host_home, spec.default_home, spec.host)
+    return _json_host(spec, config_path, home, Target(render_block(config), root))
+
+
+def _uninstall_json(
+    spec: JsonHostSpec, config_path: Path, host_home: Path | None
+) -> dict[str, object]:
+    home = _resolve_home(host_home, spec.default_home, spec.host, create=False)
+    return _json_host(spec, config_path, home, None)
+
+
+def setup_claude_code_host(
+    config_path: Path, config: KeepygagaConfig, *, host_home: Path | None = None
+) -> dict[str, object]:
+    return _setup_json(CLAUDE_CODE, config_path, config, host_home)
 
 
 def setup_workbuddy_host(
-    config_path: Path,
-    config: KeepygagaConfig,
-    *,
-    host_home: Path | None = None,
-    python: Path | None = None,
+    config_path: Path, config: KeepygagaConfig, *, host_home: Path | None = None
 ) -> dict[str, object]:
-    return _setup_json_host(
-        WORKBUDDY,
-        config_path,
-        config,
-        host_home=host_home,
-        python=python,
-    )
+    return _setup_json(WORKBUDDY, config_path, config, host_home)
 
 
 def setup_antigravity_host(
-    config_path: Path,
-    config: KeepygagaConfig,
-    *,
-    host_home: Path | None = None,
-    python: Path | None = None,
+    config_path: Path, config: KeepygagaConfig, *, host_home: Path | None = None
 ) -> dict[str, object]:
-    return _setup_json_host(
-        ANTIGRAVITY,
-        config_path,
-        config,
-        host_home=host_home,
-        python=python,
-    )
+    return _setup_json(ANTIGRAVITY, config_path, config, host_home)
+
+
+def uninstall_claude_code_host(
+    config_path: Path, config: KeepygagaConfig, *, host_home: Path | None = None
+) -> dict[str, object]:
+    del config
+    return _uninstall_json(CLAUDE_CODE, config_path, host_home)
+
+
+def uninstall_workbuddy_host(
+    config_path: Path, config: KeepygagaConfig, *, host_home: Path | None = None
+) -> dict[str, object]:
+    del config
+    return _uninstall_json(WORKBUDDY, config_path, host_home)
+
+
+def uninstall_antigravity_host(
+    config_path: Path, config: KeepygagaConfig, *, host_home: Path | None = None
+) -> dict[str, object]:
+    del config
+    return _uninstall_json(ANTIGRAVITY, config_path, host_home)
+
+
+# Grok -------------------------------------------------------------------------------
 
 
 def _run_grok(
@@ -711,16 +517,13 @@ def _run_grok(
     environment["HOME"] = str(home.parent)
     try:
         return run_captured(
-            [str(binary), *arguments],
-            timeout=30,
-            env=environment,
-            cwd=home.parent,
+            [str(binary), *arguments], timeout=30, env=environment, cwd=home.parent
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise HostSetupError(f"Grok CLI could not be executed: {exc}") from exc
 
 
-def _grok_registrations(binary: Path, home: Path) -> list[Mapping[str, Any]]:
+def _grok_keepygaga_registrations(binary: Path, home: Path) -> int:
     listed = _run_grok(binary, home, ["mcp", "list", "--json"])
     if listed.returncode != 0:
         raise HostSetupError(
@@ -732,170 +535,60 @@ def _grok_registrations(binary: Path, home: Path) -> list[Mapping[str, Any]]:
         raise HostSetupError("Grok returned invalid MCP registration JSON") from exc
     if not isinstance(payload, list):
         raise HostSetupError("Grok returned an invalid MCP registration list")
-    return [item for item in payload if isinstance(item, Mapping)]
-
-
-def _matching_grok_registration(
-    registration: Mapping[str, Any],
-    invocation: McpInvocation,
-    environment: Mapping[str, str],
-) -> bool:
-    return (
-        registration.get("name") == "keepygaga"
-        and registration.get("scope") == "user"
-        and registration.get("enabled") is True
-        and registration.get("command") == str(invocation.command)
-        and registration.get("args") == list(invocation.args)
-        and registration.get("env") == dict(environment)
+    return sum(
+        1
+        for item in payload
+        if isinstance(item, Mapping)
+        and item.get("name") == "keepygaga"
+        and item.get("scope") == "user"
     )
 
 
-def _single_grok_registration(
-    registrations: Sequence[Mapping[str, Any]],
-) -> Mapping[str, Any] | None:
-    matching = [
-        item
-        for item in registrations
-        if item.get("name") == "keepygaga" and item.get("scope") == "user"
-    ]
-    if len(matching) > 1:
-        raise HostSetupError("Grok returned duplicate user Keepygaga registrations")
-    return matching[0] if matching else None
+def _grok_config_mentions_keepygaga(home: Path) -> bool:
+    path = home / "config.toml"
+    ensure_regular_target(path)
+    try:
+        return path.exists() and b"keepygaga" in path.read_bytes().lower()
+    except OSError as exc:
+        raise HostSetupError(f"Grok config could not be read: {path}") from exc
 
 
-def _prepare_grok_mcp(
-    home: Path,
-    config_path: Path,
-    *,
-    invocation: McpInvocation,
-    grok_binary: Path | None,
-) -> GrokMcpPlan:
-    selected_binary = grok_binary or (
+def _grok_binary(grok_binary: Path | None) -> Path:
+    selected = grok_binary or (
         Path(found).resolve() if (found := shutil.which("grok")) else None
     )
-    if (
-        selected_binary is None
-        or not selected_binary.is_file()
-        or not os.access(selected_binary, os.X_OK)
-    ):
+    if selected is None or not selected.is_file() or not os.access(selected, os.X_OK):
         raise HostSetupError("Grok CLI could not be located")
+    return selected
+
+
+def remove_grok_mcp(home: Path, *, grok_binary: Path | None) -> dict[str, object]:
+    """Remove the user-scope `keepygaga` MCP server an earlier release registered."""
     config_file = home / "config.toml"
-    _ensure_regular_target(config_file)
-    try:
-        original = config_file.read_bytes() if config_file.exists() else None
-    except OSError as exc:
-        raise HostSetupError(f"Grok config could not be read: {config_file}") from exc
-    current = _single_grok_registration(_grok_registrations(selected_binary, home))
-    raw_environment = current.get("env", {}) if current is not None else {}
-    if not isinstance(raw_environment, Mapping) or not all(
-        isinstance(key, str) and isinstance(value, str)
-        for key, value in raw_environment.items()
-    ):
-        raise HostSetupError("existing Grok Keepygaga MCP environment is invalid")
-    supported_environment = {"KEEPYGAGA_CONFIG", "KEEPYGAGA_WRITER"}
-    if set(raw_environment) - supported_environment:
-        raise HostSetupError(
-            "existing Grok Keepygaga MCP registration has additional environment "
-            "variables that cannot be safely passed through the Grok CLI"
-        )
-    desired_environment = dict(raw_environment)
-    desired_environment["KEEPYGAGA_CONFIG"] = str(config_path.resolve())
-    needs_update = current is None or not _matching_grok_registration(
-        current, invocation, desired_environment
-    )
-    return GrokMcpPlan(
-        binary=selected_binary,
-        home=home,
-        config_path=config_file,
-        config_original=original,
-        invocation=invocation,
-        desired_env=desired_environment,
-        needs_update=needs_update,
-    )
-
-
-def _apply_grok_mcp(plan: GrokMcpPlan) -> dict[str, object]:
-    if not plan.needs_update:
-        current = _single_grok_registration(_grok_registrations(plan.binary, plan.home))
-        if current is None or not _matching_grok_registration(
-            current, plan.invocation, plan.desired_env
-        ):
-            raise HostSetupError("Grok MCP registration changed after preflight")
-        return _json_result("no_op", key="keepygaga", path=str(plan.config_path))
-    try:
-        live = plan.config_path.read_bytes() if plan.config_path.exists() else None
-    except OSError as exc:
-        raise HostSetupError(
-            f"Grok config could not be re-read: {plan.config_path}"
-        ) from exc
-    if live != plan.config_original:
-        raise HostSetupError(f"write conflict while updating {plan.config_path}")
-    backup = (
-        _exclusive_backup(plan.config_path, plan.config_original)
-        if plan.config_original is not None
-        else None
-    )
-    environment_arguments = [
-        value
-        for key in sorted(plan.desired_env)
-        for value in ("--env", f"{key}={plan.desired_env[key]}")
-    ]
-    added = _run_grok(
-        plan.binary,
-        plan.home,
-        [
-            "mcp",
-            "add",
-            "--scope",
-            "user",
-            *environment_arguments,
-            "keepygaga",
-            "--",
-            str(plan.invocation.command),
-            *plan.invocation.args,
-        ],
-    )
-    if added.returncode != 0:
-        raise HostSetupError(f"Grok MCP registration failed (exit {added.returncode})")
-    try:
-        current = _single_grok_registration(_grok_registrations(plan.binary, plan.home))
-        if current is None or not _matching_grok_registration(
-            current, plan.invocation, plan.desired_env
-        ):
-            raise HostSetupError(
-                "Grok MCP registration does not match the requested transport"
-            )
-    except HostSetupError as exc:
-        recovery: dict[str, object] = (
-            {
-                "action": "restore_file",
-                "source": str(backup),
-                "destination": str(plan.config_path),
-            }
-            if backup is not None
-            else {
-                "action": "remove_new_registration",
-                "command": "grok mcp remove --scope user keepygaga",
-            }
-        )
+    if not _grok_config_mentions_keepygaga(home):
+        return json_result("no_op", key="keepygaga", path=str(config_file))
+    binary = _grok_binary(grok_binary)
+    count = _grok_keepygaga_registrations(binary, home)
+    if count == 0:
+        return json_result("no_op", key="keepygaga", path=str(config_file))
+    if count > 1:
+        raise HostSetupError("Grok returned duplicate user Keepygaga registrations")
+    original = config_file.read_bytes()
+    backup = exclusive_backup(config_file, original)
+    removed = _run_grok(binary, home, ["mcp", "remove", "--scope", "user", "keepygaga"])
+    if removed.returncode != 0:
+        raise HostSetupError(f"Grok MCP removal failed (exit {removed.returncode})")
+    if _grok_keepygaga_registrations(binary, home):
         raise HostSetupPartialError(
-            f"Grok accepted the MCP update but verification failed: {exc}",
+            "Grok accepted the MCP removal but the registration remains",
             {
-                "mcp": _json_result(
-                    "applied",
-                    key="keepygaga",
-                    path=str(plan.config_path),
-                    verified=False,
-                    backup=str(backup) if backup else None,
-                    recovery=recovery,
+                "mcp": json_result(
+                    "applied", key="keepygaga", verified=False, backup=str(backup)
                 )
             },
-        ) from exc
-    return _json_result(
-        "applied",
-        key="keepygaga",
-        path=str(plan.config_path),
-        backup=str(backup) if backup else None,
+        )
+    return json_result(
+        "applied", key="keepygaga", path=str(config_file), backup=str(backup)
     )
 
 
@@ -913,14 +606,14 @@ def resolve_grok_rules_path(home: Path) -> Path:
     if title_case is None and upper_case is None:
         return home / "Agents.md"
     if title_case is None:
-        return upper_case  # type: ignore[return-value]
+        assert upper_case is not None
+        return upper_case
     try:
         same_file = upper_case is not None and os.path.samefile(title_case, upper_case)
     except OSError as exc:
         raise HostSetupError("Grok global rules could not be compared") from exc
     if upper_case is None or same_file:
         return title_case
-
     managed: list[Path] = []
     for candidate in (title_case, upper_case):
         try:
@@ -936,624 +629,66 @@ def resolve_grok_rules_path(home: Path) -> Path:
     return managed[0] if managed else title_case
 
 
+_GROK_HOOK_FILES = ("keepygaga.json", "agent-hook-runtime.json")
+
+
+def _hooks_file_plan(path: Path, fragment: dict[str, Any]) -> FilePlan:
+    original, existing = _load_json_object(path)
+    if original is None:
+        return FilePlan(path, None, None)
+    try:
+        merged = strip_owned_hooks(existing, fragment)
+    except Exception as exc:
+        raise HostSetupError(f"Keepygaga rejected host hooks: {exc}") from exc
+    return FilePlan(path, original, None if merged == existing else _json_bytes(merged))
+
+
+def _grok_home(host_home: Path | None, *, create: bool) -> Path:
+    home = _resolve_home(host_home, ".grok", "grok", create=create)
+    if home.name != ".grok":
+        raise HostSetupError(
+            "Grok home must be named .grok so its CLI uses the same config"
+        )
+    return home
+
+
+def _grok(
+    config_path: Path,
+    home: Path,
+    target: Target | None,
+    grok_binary: Path | None,
+) -> dict[str, object]:
+    def run() -> dict[str, object]:
+        if not home.exists():
+            skipped = json_result("no_op", reason="Grok home was not found")
+            return {"rules": skipped, "mcp": skipped, "hooks": skipped}
+        fragment = _hook_fragment("grok", config_path)
+        hook_plans = [
+            _hooks_file_plan(home / "hooks" / name, fragment)
+            for name in _GROK_HOOK_FILES
+        ]
+        rules_path = resolve_grok_rules_path(home)
+        steps: list[tuple[str, Callable[[], dict[str, object]]]] = [
+            ("mcp", lambda: remove_grok_mcp(home, grok_binary=grok_binary)),
+            ("rules", _rules_step(rules_path, target)),
+            ("hooks", lambda: _apply(hook_plans[0], "hooks file")),
+            ("legacy_hooks", lambda: _apply(hook_plans[1], "legacy hooks file")),
+        ]
+        return _run_steps(steps)
+
+    return _result("grok", _locked(home, "grok", run))
+
+
 def setup_grok_host(
     config_path: Path,
     config: KeepygagaConfig,
     *,
     host_home: Path | None = None,
-    python: Path | None = None,
     grok_binary: Path | None = None,
 ) -> dict[str, object]:
-    _memory_root, doctor = _validated_source(config_path, config)
-    home = _resolve_home(host_home, ".grok", "grok")
-    if home.name != ".grok":
-        raise HostSetupError(
-            "Grok home must be named .grok so its CLI uses the same config"
-        )
-    invocation = _select_mcp_invocation(python)
-    lock = FileLock(str(home / ".keepygaga-host-setup.lock"), timeout=30)
-    try:
-        lock.acquire()
-    except (FileLockTimeout, OSError) as exc:
-        raise HostSetupError(f"grok setup lock could not be acquired: {exc}") from exc
-    components: dict[str, object] = {}
-    try:
-        fragment = _hook_fragment("grok", config_path, enabled=False)
-        mcp_plan = _prepare_grok_mcp(
-            home,
-            config_path,
-            invocation=invocation,
-            grok_binary=grok_binary,
-        )
-        rules_plan = _prepare_rules(resolve_grok_rules_path(home))
-        hooks_path = home / "hooks" / "keepygaga.json"
-        hooks_plan = _prepare_json_hooks_removal(hooks_path, fragment)
-        legacy_hooks_plan = _prepare_json_hooks_removal(
-            home / "hooks" / "agent-hook-runtime.json",
-            fragment,
-        )
-        try:
-            components["mcp"] = _apply_grok_mcp(mcp_plan)
-            components["rules"] = _apply_file(rules_plan)
-            hooks_result = (
-                _apply_file(hooks_plan)
-                if hooks_plan is not None
-                else _json_result(
-                    "no_op",
-                    path=str(hooks_path),
-                    reason="Grok memory guidance uses the managed Agent Contract",
-                )
-            )
-            components["hooks"] = {**hooks_result, "mode": "rules_fallback"}
-            components["legacy_hooks"] = (
-                _apply_file(legacy_hooks_plan)
-                if legacy_hooks_plan is not None
-                else _absent_component(
-                    home / "hooks" / "agent-hook-runtime.json",
-                    kind="legacy hooks file",
-                )
-            )
-        except Exception as exc:
-            _raise_component_failure(exc, components)
-    finally:
-        lock.release()
-    return _json_result(
-        _component_status(components),
-        host="grok",
-        version=__version__,
-        doctor=doctor.get("status", "unknown"),
-        **components,
-        restart_required=True,
-    )
-
-
-def _prepare_hermes_config(
-    path: Path,
-    *,
-    invocation: McpInvocation,
-    config_path: Path,
-    hook_selection: dict[str, Any],
-) -> HermesConfigPlan:
-    original, loaded = _load_yaml_object(path)
-    merged = deepcopy(loaded)
-    raw_servers = merged.get("mcp_servers")
-    if raw_servers is None:
-        merged["mcp_servers"] = {}
-        servers = merged["mcp_servers"]
-    elif isinstance(raw_servers, MutableMapping):
-        servers = raw_servers
-    else:
-        raise HostSetupError(f"mcp_servers must be a mapping: {path}")
-    matching_keys = [
-        key for key in servers if isinstance(key, str) and key.casefold() == "keepygaga"
-    ]
-    if len(matching_keys) > 1:
-        raise HostSetupError(
-            f"multiple case-insensitive Keepygaga MCP registrations: {path}"
-        )
-    current_key = matching_keys[0] if matching_keys else "keepygaga"
-    previous_mcp = deepcopy(servers.get(current_key))
-    servers["keepygaga"] = _updated_mcp_entry(
-        servers.get(current_key),
-        invocation=invocation,
-        config_path=config_path,
-        fixed_fields={},
-    )
-    if current_key != "keepygaga":
-        servers.pop(current_key)
-    mcp_changed = current_key != "keepygaga" or previous_mcp != servers["keepygaga"]
-    before_hooks = deepcopy(merged.get("hooks"))
-    try:
-        hook_merged = merge_hook_fragment(_plain_data(merged), hook_selection)
-    except Exception as exc:
-        raise HostSetupError(f"Keepygaga rejected Hermes hooks: {exc}") from exc
-    desired_hooks = hook_merged.get("hooks")
-    if before_hooks is None and desired_hooks in ({}, []):
-        desired_hooks = None
-    hooks_changed = _plain_data(before_hooks) != _plain_data(desired_hooks)
-    if hooks_changed:
-        if desired_hooks is None:
-            merged.pop("hooks", None)
-        else:
-            merged["hooks"] = desired_hooks
-    content = _yaml_bytes(merged)
-    if not mcp_changed and not hooks_changed and original is not None:
-        content = original
-    return HermesConfigPlan(
-        file=FilePlan(path, original, content),
-        mcp_changed=mcp_changed,
-        hooks_changed=hooks_changed,
-    )
-
-
-def setup_hermes_host(
-    config_path: Path,
-    config: KeepygagaConfig,
-    *,
-    host_home: Path | None = None,
-    python: Path | None = None,
-) -> dict[str, object]:
-    _memory_root, doctor = _validated_source(config_path, config)
-    home = _resolve_home(host_home, ".hermes", "hermes")
-    invocation = _select_mcp_invocation(python)
-    lock = FileLock(str(home / ".keepygaga-host-setup.lock"), timeout=30)
-    try:
-        lock.acquire()
-    except (FileLockTimeout, OSError) as exc:
-        raise HostSetupError(f"hermes setup lock could not be acquired: {exc}") from exc
-    components: dict[str, object] = {}
-    try:
-        selection = _hook_fragment("hermes", config_path)
-        config_plan = _prepare_hermes_config(
-            home / "config.yaml",
-            invocation=invocation,
-            config_path=config_path,
-            hook_selection=selection,
-        )
-        rules_plan = _prepare_rules(home / "SOUL.md")
-        try:
-            host_config = _apply_file(config_plan.file)
-            host_applied = host_config["status"] == "applied"
-            components["mcp"] = _json_result(
-                "applied" if host_applied and config_plan.mcp_changed else "no_op",
-                key="keepygaga",
-                path=str(config_plan.file.path),
-                backup=host_config.get("backup") if config_plan.mcp_changed else None,
-            )
-            components["hooks"] = _json_result(
-                "applied" if host_applied and config_plan.hooks_changed else "no_op",
-                host_config={
-                    "status": (
-                        "applied"
-                        if host_applied and config_plan.hooks_changed
-                        else "no_op"
-                    ),
-                    "path": str(config_plan.file.path),
-                    "backup": (
-                        host_config.get("backup") if config_plan.hooks_changed else None
-                    ),
-                },
-                approval_required=config_plan.hooks_changed,
-            )
-            components["rules"] = _apply_file(rules_plan)
-        except Exception as exc:
-            if _has_applied_component(components):
-                raise HostSetupPartialError(str(exc), components) from exc
-            if isinstance(exc, HostSetupError):
-                raise
-            raise HostSetupError(str(exc)) from exc
-    finally:
-        lock.release()
-    return _json_result(
-        _component_status(components),
-        host="hermes",
-        version=__version__,
-        doctor=doctor.get("status", "unknown"),
-        **components,
-        restart_required=True,
-    )
-
-
-def remove_retired_hooks(host: str, config_path: Path) -> dict[str, object]:
-    """Remove only Keepygaga Hook commands for retired actions; add nothing."""
-    specs = {item.host: item for item in (CLAUDE_CODE, WORKBUDDY, ANTIGRAVITY)}
-    default_home = specs[host].default_home if host in specs else f".{host}"
-    home = _resolve_home(None, default_home, host, create=False)
-    if not home.is_dir():
-        return _absent_component(home, kind=f"{host} home")
-    fragment_host = specs[host].hook_fragment if host in specs else host
-    retired = retired_hooks_fragment(
-        _hook_fragment(fragment_host, config_path, enabled=False)
-    )
-    lock = FileLock(str(home / ".keepygaga-host-setup.lock"), timeout=30)
-    try:
-        lock.acquire()
-    except (FileLockTimeout, OSError) as exc:
-        raise HostSetupError(f"{host} setup lock could not be acquired: {exc}") from exc
-    try:
-        if host == "hermes":
-            path = home / "config.yaml"
-            original, loaded = _load_yaml_object(path)
-            if original is None:
-                return _absent_component(path, kind="Hermes config")
-            merged = deepcopy(loaded)
-            if not _remove_hermes_hooks(merged, retired):
-                return _json_result("no_op", path=str(path))
-            return _apply_file(FilePlan(path, original, _yaml_bytes(merged)))
-        paths = (
-            [
-                home / "hooks" / name
-                for name in ("keepygaga.json", "agent-hook-runtime.json")
-            ]
-            if host == "grok"
-            else [home / specs[host].hook_relative]
-        )
-        components: dict[str, object] = {}
-        try:
-            for path in paths:
-                plan = _prepare_json_hooks_removal(path, retired)
-                components[str(path)] = (
-                    _apply_file(plan)
-                    if plan is not None
-                    else _absent_component(path, kind="hooks file")
-                )
-        except Exception as exc:
-            _raise_component_failure(exc, components)
-        return _json_result(_component_status(components), files=components)
-    finally:
-        lock.release()
-
-
-def _prepare_rules_removal(path: Path) -> FilePlan | None:
-    _ensure_regular_target(path)
-    if not path.exists():
-        return None
-    try:
-        original = path.read_bytes()
-        existing = original.decode("utf-8")
-    except (OSError, UnicodeError) as exc:
-        raise HostSetupError(f"global rules could not be read: {path}") from exc
-    removed = remove_managed_contract(
-        existing,
-        source=str(path),
-        legacy=load_legacy_contract(),
-    )
-    content = removed.encode("utf-8")
-    if content == original:
-        content = original
-    return FilePlan(path, original, content)
-
-
-def _prepare_json_mcp_removal(path: Path) -> FilePlan | None:
-    original, loaded = _load_json_object(path)
-    if original is None:
-        return None
-    servers = loaded.get("mcpServers")
-    merged = dict(loaded)
-    changed = False
-    if servers is None:
-        server_map: dict[str, Any] | None = None
-    elif not isinstance(servers, Mapping):
-        raise HostSetupError(f"mcpServers must be an object: {path}")
-    else:
-        server_map = dict(servers)
-        matching_keys = [
-            key
-            for key in server_map
-            if isinstance(key, str) and key.casefold() == "keepygaga"
-        ]
-        if len(matching_keys) > 1:
-            raise HostSetupError(
-                f"multiple case-insensitive Keepygaga MCP registrations: {path}"
-            )
-        if matching_keys:
-            server_map.pop(matching_keys[0])
-            merged["mcpServers"] = server_map
-            changed = True
-    disabled_servers = loaded.get("disabledMcpServers")
-    if disabled_servers is not None:
-        if not isinstance(disabled_servers, list) or not all(
-            isinstance(key, str) for key in disabled_servers
-        ):
-            raise HostSetupError(f"disabledMcpServers must be a string list: {path}")
-        normalized_disabled = [
-            key for key in disabled_servers if key.casefold() != "keepygaga"
-        ]
-        if normalized_disabled != list(disabled_servers):
-            merged["disabledMcpServers"] = normalized_disabled
-            changed = True
-    if not changed:
-        return FilePlan(path, original, original)
-    return FilePlan(path, original, _json_bytes(merged))
-
-
-def _prepare_existing_json_mcp_removal(path: Path) -> ExistingJsonMcpPlan:
-    original, loaded = _load_json_object(path)
-    if original is None:
-        return ExistingJsonMcpPlan(path, None, None)
-    update = _prepare_json_mcp_removal(path)
-    if update is None or update.content == original:
-        return ExistingJsonMcpPlan(path, original, None)
-    return ExistingJsonMcpPlan(path, original, update)
-
-
-def _without_empty_hook_target(
-    existing: Mapping[str, Any],
-    merged: dict[str, Any],
-    fragment: Mapping[str, Any],
-) -> dict[str, Any]:
-    target = fragment.get("merge_target")
-    if not isinstance(target, str) or not target:
-        return merged
-    if target in existing:
-        return merged
-    added = merged.get(target)
-    if added in ({}, []):
-        cleaned = dict(merged)
-        cleaned.pop(target, None)
-        return cleaned
-    return merged
-
-
-def _prepare_json_hooks_removal(
-    path: Path,
-    fragment: Mapping[str, Any],
-) -> FilePlan | None:
-    original, existing = _load_json_object(path)
-    if original is None:
-        return None
-    strip_fragment = dict(fragment)
-    strip_fragment["payload"] = {}
-    try:
-        merged = merge_hook_fragment(existing, strip_fragment)
-    except Exception as exc:
-        raise HostSetupError(f"Keepygaga rejected host hooks: {exc}") from exc
-    merged = _without_empty_hook_target(existing, merged, strip_fragment)
-    if merged == existing:
-        return FilePlan(path, original, original)
-    return FilePlan(path, original, _json_bytes(merged))
-
-
-def _absent_component(path: Path, *, kind: str) -> dict[str, object]:
-    return _json_result("no_op", path=str(path), reason=f"{kind} was not found")
-
-
-def _run_uninstall_components(
-    *,
-    host: str,
-    mcp_plan: FilePlan | None,
-    rules_plan: FilePlan | None,
-    hooks_plan: FilePlan | None,
-    legacy_mcp_plan: ExistingJsonMcpPlan | None = None,
-    mcp_path: Path,
-    rules_path: Path,
-    hooks_path: Path,
-) -> dict[str, object]:
-    components: dict[str, object] = {}
-    try:
-        components["hooks"] = (
-            _apply_file(hooks_plan)
-            if hooks_plan is not None
-            else _absent_component(hooks_path, kind="hooks file")
-        )
-        components["rules"] = (
-            _apply_file(rules_plan)
-            if rules_plan is not None
-            else _absent_component(rules_path, kind="global rules file")
-        )
-        if legacy_mcp_plan is not None:
-            components["legacy_mcp"] = _apply_existing_json_mcp(legacy_mcp_plan)
-        components["mcp"] = (
-            _apply_file(mcp_plan)
-            if mcp_plan is not None
-            else _absent_component(mcp_path, kind="MCP config")
-        )
-    except Exception as exc:
-        _raise_component_failure(exc, components)
-    return _json_result(
-        _component_status(components),
-        host=host,
-        version=__version__,
-        **components,
-        restart_required=True,
-    )
-
-
-def _uninstall_json_host(
-    spec: JsonHostSpec,
-    config_path: Path,
-    config: KeepygagaConfig,
-    *,
-    host_home: Path | None,
-    python: Path | None,
-) -> dict[str, object]:
-    del config, python
-    home = _resolve_home(host_home, spec.default_home, spec.host, create=False)
-    lock = None
-    if home.exists():
-        lock = FileLock(str(home / ".keepygaga-host-setup.lock"), timeout=30)
-        try:
-            lock.acquire()
-        except (FileLockTimeout, OSError) as exc:
-            raise HostSetupError(
-                f"{spec.host} setup lock could not be acquired: {exc}"
-            ) from exc
-    try:
-        fragment = _hook_fragment(spec.hook_fragment, config_path, enabled=False)
-        mcp_path = spec.mcp_path(home)
-        rules_path = home / spec.rules_relative
-        hooks_path = home / spec.hook_relative
-        mcp = _prepare_json_mcp_removal(mcp_path)
-        legacy_mcp = (
-            _prepare_existing_json_mcp_removal(spec.legacy_mcp_path(home))
-            if spec.legacy_mcp_path is not None
-            else None
-        )
-        rules = _prepare_rules_removal(rules_path)
-        hooks = _prepare_json_hooks_removal(hooks_path, fragment)
-        return _run_uninstall_components(
-            host=spec.host,
-            mcp_plan=mcp,
-            rules_plan=rules,
-            hooks_plan=hooks,
-            legacy_mcp_plan=legacy_mcp,
-            mcp_path=mcp_path,
-            rules_path=rules_path,
-            hooks_path=hooks_path,
-        )
-    finally:
-        if lock is not None:
-            lock.release()
-
-
-def uninstall_claude_code_host(
-    config_path: Path,
-    config: KeepygagaConfig,
-    *,
-    host_home: Path | None = None,
-    python: Path | None = None,
-) -> dict[str, object]:
-    return _uninstall_json_host(
-        CLAUDE_CODE,
-        config_path,
-        config,
-        host_home=host_home,
-        python=python,
-    )
-
-
-def uninstall_workbuddy_host(
-    config_path: Path,
-    config: KeepygagaConfig,
-    *,
-    host_home: Path | None = None,
-    python: Path | None = None,
-) -> dict[str, object]:
-    return _uninstall_json_host(
-        WORKBUDDY,
-        config_path,
-        config,
-        host_home=host_home,
-        python=python,
-    )
-
-
-def uninstall_antigravity_host(
-    config_path: Path,
-    config: KeepygagaConfig,
-    *,
-    host_home: Path | None = None,
-    python: Path | None = None,
-) -> dict[str, object]:
-    return _uninstall_json_host(
-        ANTIGRAVITY,
-        config_path,
-        config,
-        host_home=host_home,
-        python=python,
-    )
-
-
-def _prepare_grok_mcp_removal(
-    home: Path,
-    *,
-    grok_binary: Path | None,
-) -> GrokMcpPlan:
-    selected_binary = grok_binary or (
-        Path(found).resolve() if (found := shutil.which("grok")) else None
-    )
-    if (
-        selected_binary is None
-        or not selected_binary.is_file()
-        or not os.access(selected_binary, os.X_OK)
-    ):
-        raise HostSetupError("Grok CLI could not be located")
-    config_file = home / "config.toml"
-    _ensure_regular_target(config_file)
-    try:
-        original = config_file.read_bytes() if config_file.exists() else None
-    except OSError as exc:
-        raise HostSetupError(f"Grok config could not be read: {config_file}") from exc
-    registrations = [
-        item
-        for item in _grok_registrations(selected_binary, home)
-        if item.get("name") == "keepygaga" and item.get("scope") == "user"
-    ]
-    if len(registrations) > 1:
-        raise HostSetupError("Grok returned duplicate user Keepygaga registrations")
-    return GrokMcpPlan(
-        binary=selected_binary,
-        home=home,
-        config_path=config_file,
-        config_original=original,
-        invocation=McpInvocation(Path(sys.executable), ()),
-        desired_env={},
-        needs_update=bool(registrations),
-    )
-
-
-def _apply_grok_mcp_removal(plan: GrokMcpPlan) -> dict[str, object]:
-    if not plan.needs_update:
-        registrations = [
-            item
-            for item in _grok_registrations(plan.binary, plan.home)
-            if item.get("name") == "keepygaga" and item.get("scope") == "user"
-        ]
-        if registrations:
-            raise HostSetupError("Grok MCP registration changed after preflight")
-        return _json_result("no_op", key="keepygaga", path=str(plan.config_path))
-    try:
-        live = plan.config_path.read_bytes() if plan.config_path.exists() else None
-    except OSError as exc:
-        raise HostSetupError(
-            f"Grok config could not be re-read: {plan.config_path}"
-        ) from exc
-    if live != plan.config_original:
-        raise HostSetupError(f"write conflict while updating {plan.config_path}")
-    backup = (
-        _exclusive_backup(plan.config_path, plan.config_original)
-        if plan.config_original is not None
-        else None
-    )
-    removed = _run_grok(
-        plan.binary,
-        plan.home,
-        ["mcp", "remove", "--scope", "user", "keepygaga"],
-    )
-    if removed.returncode != 0:
-        raise HostSetupError(f"Grok MCP removal failed (exit {removed.returncode})")
-    recovery: dict[str, object] = (
-        {
-            "action": "restore_file",
-            "source": str(backup),
-            "destination": str(plan.config_path),
-        }
-        if backup is not None
-        else {
-            "action": "manual_restore_required",
-            "reason": "Keepygaga MCP registration was not removed",
-        }
-    )
-    try:
-        remaining = [
-            item
-            for item in _grok_registrations(plan.binary, plan.home)
-            if item.get("name") == "keepygaga" and item.get("scope") == "user"
-        ]
-    except HostSetupError as exc:
-        raise HostSetupPartialError(
-            f"Grok accepted the MCP removal but verification failed: {exc}",
-            {
-                "mcp": _json_result(
-                    "applied",
-                    key="keepygaga",
-                    path=str(plan.config_path),
-                    verified=False,
-                    backup=str(backup) if backup else None,
-                    recovery=recovery,
-                )
-            },
-        ) from exc
-    if remaining:
-        raise HostSetupPartialError(
-            "Grok accepted the MCP removal but verification failed",
-            {
-                "mcp": _json_result(
-                    "applied",
-                    key="keepygaga",
-                    path=str(plan.config_path),
-                    verified=False,
-                    backup=str(backup) if backup else None,
-                    recovery=recovery,
-                )
-            },
-        )
-    return _json_result(
-        "applied",
-        key="keepygaga",
-        path=str(plan.config_path),
-        backup=str(backup) if backup else None,
-    )
+    root = validate_host_source(config_path, config)
+    home = _grok_home(host_home, create=True)
+    return _grok(config_path, home, Target(render_block(config), root), grok_binary)
 
 
 def uninstall_grok_host(
@@ -1561,232 +696,181 @@ def uninstall_grok_host(
     config: KeepygagaConfig,
     *,
     host_home: Path | None = None,
-    python: Path | None = None,
     grok_binary: Path | None = None,
 ) -> dict[str, object]:
-    del config, python
-    home = _resolve_home(host_home, ".grok", "grok", create=False)
-    if home.name != ".grok":
-        raise HostSetupError(
-            "Grok home must be named .grok so its CLI uses the same config"
-        )
-    lock = None
-    if home.exists():
-        lock = FileLock(str(home / ".keepygaga-host-setup.lock"), timeout=30)
-        try:
-            lock.acquire()
-        except (FileLockTimeout, OSError) as exc:
-            raise HostSetupError(
-                f"grok setup lock could not be acquired: {exc}"
-            ) from exc
-    components: dict[str, object] = {}
-    try:
-        fragment = _hook_fragment("grok", config_path, enabled=False)
-        mcp_plan = (
-            _prepare_grok_mcp_removal(home, grok_binary=grok_binary)
-            if home.exists()
-            else None
-        )
-        rules_path = (
-            resolve_grok_rules_path(home) if home.exists() else home / "Agents.md"
-        )
-        rules_plan = _prepare_rules_removal(rules_path) if home.exists() else None
-        hooks_path = home / "hooks" / "keepygaga.json"
-        hooks_plan = _prepare_json_hooks_removal(hooks_path, fragment)
-        legacy_hooks_path = home / "hooks" / "agent-hook-runtime.json"
-        legacy_hooks_plan = _prepare_json_hooks_removal(legacy_hooks_path, fragment)
-        try:
-            components["hooks"] = (
-                _apply_file(hooks_plan)
-                if hooks_plan is not None
-                else (
-                    _json_result(
-                        "skipped",
-                        reason="compatible Agent Hook Runtime was not selected",
-                    )
-                    if fragment is None
-                    else _absent_component(hooks_path, kind="hooks file")
-                )
-            )
-            components["legacy_hooks"] = (
-                _apply_file(legacy_hooks_plan)
-                if legacy_hooks_plan is not None
-                else _absent_component(legacy_hooks_path, kind="legacy hooks file")
-            )
-            components["rules"] = (
-                _apply_file(rules_plan)
-                if rules_plan is not None
-                else _absent_component(rules_path, kind="global rules file")
-            )
-            components["mcp"] = (
-                _apply_grok_mcp_removal(mcp_plan)
-                if mcp_plan is not None
-                else _json_result(
-                    "no_op",
-                    key="keepygaga",
-                    path=str(home / "config.toml"),
-                    reason="Grok home was not found",
-                )
-            )
-        except Exception as exc:
-            _raise_component_failure(exc, components)
-    finally:
-        if lock is not None:
-            lock.release()
-    return _json_result(
-        _component_status(components),
-        host="grok",
-        version=__version__,
-        **components,
-        restart_required=True,
-    )
+    del config
+    return _grok(config_path, _grok_home(host_home, create=False), None, grok_binary)
+
+
+# Hermes -----------------------------------------------------------------------------
 
 
 def _remove_hermes_mcp(merged: MutableMapping[str, Any], path: Path) -> bool:
-    raw_servers = merged.get("mcp_servers")
-    if isinstance(raw_servers, MutableMapping) and any(
-        isinstance(key, str) and key.casefold() == "keepygaga" for key in raw_servers
-    ):
-        matching = [
-            key
-            for key in list(raw_servers)
-            if isinstance(key, str) and key.casefold() == "keepygaga"
-        ]
-        if len(matching) > 1:
-            raise HostSetupError(
-                f"multiple case-insensitive Keepygaga MCP registrations: {path}"
-            )
-        raw_servers.pop(matching[0])
-        return True
-    elif raw_servers is not None and not isinstance(raw_servers, MutableMapping):
+    servers = merged.get("mcp_servers")
+    if servers is None:
+        return False
+    if not isinstance(servers, MutableMapping):
         raise HostSetupError(f"mcp_servers must be a mapping: {path}")
-    return False
+    matching = [
+        key
+        for key in list(servers)
+        if isinstance(key, str) and key.casefold() == "keepygaga"
+    ]
+    if len(matching) > 1:
+        raise HostSetupError(
+            f"multiple case-insensitive Keepygaga MCP registrations: {path}"
+        )
+    if matching:
+        servers.pop(matching[0])
+    return bool(matching)
 
 
 def _remove_hermes_hooks(
-    merged: MutableMapping[str, Any],
-    fragment: Mapping[str, Any],
+    merged: MutableMapping[str, Any], fragment: dict[str, Any]
 ) -> bool:
-    before_hooks = deepcopy(merged.get("hooks"))
-    strip_fragment = dict(fragment)
-    strip_fragment["payload"] = {}
+    before = deepcopy(merged.get("hooks"))
     try:
-        hook_merged = merge_hook_fragment(_plain_data(merged), strip_fragment)
+        stripped = strip_owned_hooks(_plain_data(merged), fragment)
     except Exception as exc:
         raise HostSetupError(f"Keepygaga rejected Hermes hooks: {exc}") from exc
-    desired_hooks = hook_merged.get("hooks")
-    if before_hooks is None and desired_hooks in ({}, []):
-        desired_hooks = None
-    changed = _plain_data(before_hooks) != _plain_data(desired_hooks)
-    if changed and desired_hooks is None:
+    desired = stripped.get("hooks")
+    if before is None and desired in ({}, [], None):
+        return False
+    changed = _plain_data(before) != _plain_data(desired)
+    if changed and desired is None:
         merged.pop("hooks", None)
     elif changed:
-        merged["hooks"] = desired_hooks
+        merged["hooks"] = desired
     return changed
 
 
-def _prepare_hermes_config_removal(
-    path: Path,
-    *,
-    fragment: Mapping[str, Any],
-) -> HermesConfigPlan | None:
+def _hermes_config_plan(path: Path, config_path: Path) -> FilePlan:
     original, loaded = _load_yaml_object(path)
     if original is None:
-        return None
+        return FilePlan(path, None, None)
     merged = deepcopy(loaded)
     mcp_changed = _remove_hermes_mcp(merged, path)
-    hooks_changed = _remove_hermes_hooks(merged, fragment)
-    content = _yaml_bytes(merged)
-    if not mcp_changed and not hooks_changed and original is not None:
-        content = original
-    return HermesConfigPlan(
-        file=FilePlan(path, original, content),
-        mcp_changed=mcp_changed,
-        hooks_changed=hooks_changed,
-    )
+    hooks_changed = _remove_hermes_hooks(merged, _hook_fragment("hermes", config_path))
+    if not mcp_changed and not hooks_changed:
+        return FilePlan(path, original, None)
+    return FilePlan(path, original, _yaml_bytes(merged))
+
+
+def _hermes(config_path: Path, home: Path, target: Target | None) -> dict[str, object]:
+    def run() -> dict[str, object]:
+        plan = _hermes_config_plan(home / "config.yaml", config_path)
+        rules_path = home / "SOUL.md"
+        return _run_steps(
+            [
+                ("config", lambda: _apply(plan, "Hermes config")),
+                ("rules", _rules_step(rules_path, target)),
+            ]
+        )
+
+    return _result("hermes", _locked(home, "hermes", run))
+
+
+def setup_hermes_host(
+    config_path: Path, config: KeepygagaConfig, *, host_home: Path | None = None
+) -> dict[str, object]:
+    root = validate_host_source(config_path, config)
+    home = _resolve_home(host_home, ".hermes", "hermes")
+    return _hermes(config_path, home, Target(render_block(config), root))
 
 
 def uninstall_hermes_host(
-    config_path: Path,
-    config: KeepygagaConfig,
-    *,
-    host_home: Path | None = None,
-    python: Path | None = None,
+    config_path: Path, config: KeepygagaConfig, *, host_home: Path | None = None
 ) -> dict[str, object]:
-    del config, python
+    del config
     home = _resolve_home(host_home, ".hermes", "hermes", create=False)
-    lock = None
-    if home.exists():
-        lock = FileLock(str(home / ".keepygaga-host-setup.lock"), timeout=30)
-        try:
-            lock.acquire()
-        except (FileLockTimeout, OSError) as exc:
-            raise HostSetupError(
-                f"hermes setup lock could not be acquired: {exc}"
-            ) from exc
-    components: dict[str, object] = {}
-    try:
-        fragment = _hook_fragment("hermes", config_path, enabled=False)
-        config_plan = _prepare_hermes_config_removal(
-            home / "config.yaml",
-            fragment=fragment,
+    return _hermes(config_path, home, None)
+
+
+# Shared lookups ---------------------------------------------------------------------
+
+
+def _default_home(host: str) -> Path | None:
+    if host == "codex":
+        return codex_home_path()
+    home = _resolve_home(None, _DEFAULT_HOMES[host], host, create=False)
+    return home if home.is_dir() else None
+
+
+def host_rules_path(host: str) -> Path | None:
+    """The global-rules file sync writes for a host's default home, if it exists."""
+    home = _default_home(host)
+    if home is None:
+        return None
+    if host == "codex":
+        return resolve_codex_agents_path(home)
+    if host == "grok":
+        return resolve_grok_rules_path(home)
+    if host == "hermes":
+        return home / "SOUL.md"
+    return home / JSON_HOSTS[host].rules_relative
+
+
+def host_wiring_current(host: str, config_path: Path, root: Path) -> bool:
+    """True when no legacy MCP or Hook remains and Memory Root access is granted."""
+    if host == "codex":
+        return codex_wiring_current(config_path, root)
+    home = _default_home(host)
+    if home is None:
+        return False
+    if host == "grok":
+        fragment = _hook_fragment("grok", config_path)
+        plans = [
+            _hooks_file_plan(home / "hooks" / name, fragment)
+            for name in _GROK_HOOK_FILES
+        ]
+        return not _grok_config_mentions_keepygaga(home) and not any(
+            plan.changed for plan in plans
         )
-        rules_plan = _prepare_rules_removal(home / "SOUL.md")
-        try:
-            components["rules"] = (
-                _apply_file(rules_plan)
-                if rules_plan is not None
-                else _absent_component(home / "SOUL.md", kind="global rules file")
+    if host == "hermes":
+        return not _hermes_config_plan(home / "config.yaml", config_path).changed
+    spec = JSON_HOSTS[host]
+    plans = [
+        _mcp_removal_plan(spec.mcp_path(home)),
+        _settings_plan(spec, home, config_path, root),
+    ]
+    if spec.legacy_mcp_path is not None:
+        plans.append(_mcp_removal_plan(spec.legacy_mcp_path(home)))
+    return not any(plan.changed for plan in plans)
+
+
+def remove_hooks(host: str, config_path: Path) -> dict[str, object]:
+    """Strip only Keepygaga-owned Hook commands from a host's default home."""
+    if host == "codex":
+        return remove_codex_hooks(config_path)
+    home = _default_home(host)
+    if home is None:
+        return json_result("no_op", reason=f"{host} home was not found")
+
+    def run() -> dict[str, object]:
+        if host == "hermes":
+            path = home / "config.yaml"
+            original, loaded = _load_yaml_object(path)
+            if original is None:
+                return _absent(path, "Hermes config")
+            merged = deepcopy(loaded)
+            changed = _remove_hermes_hooks(
+                merged, _hook_fragment("hermes", config_path)
             )
-            if config_plan is None:
-                components["mcp"] = _absent_component(
-                    home / "config.yaml", kind="Hermes config"
-                )
-                components["hooks"] = _absent_component(
-                    home / "config.yaml", kind="Hermes config"
-                )
-            else:
-                host_config = _apply_file(config_plan.file)
-                host_applied = host_config["status"] == "applied"
-                components["mcp"] = _json_result(
-                    "applied" if host_applied and config_plan.mcp_changed else "no_op",
-                    key="keepygaga",
-                    path=str(config_plan.file.path),
-                    backup=(
-                        host_config.get("backup") if config_plan.mcp_changed else None
-                    ),
-                )
-                components["hooks"] = _json_result(
-                    "applied"
-                    if host_applied and config_plan.hooks_changed
-                    else "no_op",
-                    host_config={
-                        "status": (
-                            "applied"
-                            if host_applied and config_plan.hooks_changed
-                            else "no_op"
-                        ),
-                        "path": str(config_plan.file.path),
-                        "backup": (
-                            host_config.get("backup")
-                            if config_plan.hooks_changed
-                            else None
-                        ),
-                    },
-                )
-        except Exception as exc:
-            if _has_applied_component(components):
-                raise HostSetupPartialError(str(exc), components) from exc
-            if isinstance(exc, HostSetupError):
-                raise
-            raise HostSetupError(str(exc)) from exc
-    finally:
-        if lock is not None:
-            lock.release()
-    return _json_result(
-        _component_status(components),
-        host="hermes",
-        version=__version__,
-        **components,
-        restart_required=True,
-    )
+            return _apply(
+                FilePlan(path, original, _yaml_bytes(merged) if changed else None),
+                "Hermes config",
+            )
+        if host == "grok":
+            fragment = _hook_fragment("grok", config_path)
+            paths = [home / "hooks" / name for name in _GROK_HOOK_FILES]
+        else:
+            spec = JSON_HOSTS[host]
+            fragment = _hook_fragment(spec.hook_fragment, config_path)
+            paths = [home / spec.hook_relative]
+        files = {
+            str(path): _apply(_hooks_file_plan(path, fragment), "hooks file")
+            for path in paths
+        }
+        return json_result(_overall(files), files=files)
+
+    return _locked(home, host, run)

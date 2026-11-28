@@ -17,20 +17,18 @@ That carefully selected core memory belongs to the user and follows them across 
 The product has three deliberately separate surfaces:
 
 - **Obsidian or another Markdown editor** is where people inspect, correct, and organize memory.
-- **MCP, Hooks, and the Agent Contract** let agents read and update that memory under explicit constraints.
-- **The `keepygaga` CLI** is a thin installation and operations control plane for host wiring, status, diagnostics, repair, upgrades, and uninstall. It is not a daily memory browser or editor.
+- **A managed block in each host's global rules** delivers the Agent Contract, Profile, Preferences, and a Memory Index. Agents read and edit the Memory Root directly with their native file tools.
+- **The `keepygaga` CLI** installs and maintains that delivery: `sync`, `check`, `doctor`, host wiring, status, repair, and uninstall. It is not a daily memory browser or editor.
 
-Keepygaga ships the complete runtime: an eight-tool MCP server, a concise global Agent Contract, built-in cross-host Hooks, and the CLI control plane. It does not require a database, embeddings, a source checkout, or an external Hook runtime. Obsidian is the recommended human interface, not a runtime dependency.
+Keepygaga needs no database, embeddings, MCP server, Hooks, or source checkout. Obsidian is the recommended human interface, not a runtime dependency.
 
-Core memory contains `profile.md`, `preferences.md`, and direct pages below `topics/`, `areas/`, and `people/`. Ongoing projects share the optional canonical index `areas/projects.md`, created with its first project Fact: one Fact per project holds a brief, its canonical Authority, and its latest verified integrated outcome and release status when available, with later changes replacing that Fact and no major-milestone threshold. For Git projects, verify the canonical remote primary branch; record a published version only when a published Release points to a tag commit containing that outcome. Complete history, terminology, architecture, operating guides, decisions, and current state remain in the repository or another direct project source.
+Core memory contains `profile.md`, `preferences.md`, and direct pages below `topics/`, `areas/`, and `people/`. Each page has `description` and `aliases` frontmatter and one Fact per body line: `- [stated|observed] content [YYYY-MM-DD]`. Ongoing projects share the optional index `areas/projects.md`, one line per project: name, brief, canonical Authority, and overall stage. Versions, releases, and recent progress are looked up live, not remembered.
 
-Host-native memories can continue to own host-specific conversation recall and project learning. Keepygaga owns the small set of stable user facts that should follow the user across hosts. A durable instruction admitted to source selection has exactly two possible owners: `preferences.md` when every connected Agent should follow it, or one host's effective global-rules entry when only that Agent should. Prose style and code style do not determine ownership by themselves. When the user has not specified the intended scope, the Agent must ask first, and one meaning may have only one source. Project rules stay in the project Authority and do not enter this choice.
+`keepygaga sync` renders one block and writes it into the global-rules file of every recorded host, replacing only that block. The block lists, in order, the Agent Contract, Profile, Preferences, and a Memory Index with one line per dynamic page, `path — description (aliases)`, under the absolute Memory Root and marked as data. Agents read a page only when its index entry matches the task. On macOS a per-user LaunchAgent runs `sync` when the Memory Root changes, with a five-minute fallback for in-place edits; elsewhere run `keepygaga sync` after editing.
 
-The public MCP surface is exactly `list`, `read`, `create`, `add`, `update`, `move`, `rename`, and `delete`.
+The block never exceeds 8 KB of UTF-8 (`[memory.limits] block_bytes`). When memory grows past it, `sync` first drops index aliases, then descriptions. If the block still does not fit, the last block that fit stays in place with one notice line naming the page to trim and the overflow in bytes. `keepygaga check` reports format problems; a malformed page is reported, never blocked, and never hides the other pages.
 
-Session bootstrap injects only `profile.md`, `preferences.md`, a shared routing rule, and descriptions of the three dynamic scopes. Agents treat those descriptions as first-stage semantic routes: when a task depends on covered information that the current request or a live direct source does not already provide, they call `list` for that scope and select pages from the returned path, description, and aliases before reading them. New or semantically updated Facts receive a Store-owned local date suffix; existing undated Facts remain readable and upgrades do not rewrite the Memory Root.
-
-Contract 3 users with existing project pages should follow the [project-index migration](docs/operations.md#project-index-migration) before their next project-memory write under the current Agent Contract.
+Host-native memories can continue to own host-specific conversation recall and project learning. Keepygaga owns stable facts about the user that hold across projects and Agents. Host global rules hold host-only practices and safety and authorization red lines. Project documents hold project commands, terms, and decisions.
 
 ## Install
 
@@ -63,41 +61,33 @@ Interactive installation first offers a Memory Root path, then detects available
 keepygaga install --yes --host codex --host claude-code
 ```
 
-Supported adapters are Codex, Claude Code, WorkBuddy, Grok, Hermes, and Antigravity CLI. Each adapter manages only its `keepygaga` MCP registration, the Keepygaga-owned Agent Contract block, and Keepygaga-owned Hook entries. Unrelated host configuration is preserved.
+Supported adapters are Codex, Claude Code, WorkBuddy, Grok, Hermes, and Antigravity CLI. For each selected host, `install` writes the managed block, grants the host write access to the Memory Root where a verified setting exists (Codex `sandbox_workspace_write.writable_roots`, Claude Code `permissions.additionalDirectories`), and removes the `keepygaga` MCP registration and Keepygaga-owned Hooks left by earlier releases. Unrelated host configuration is preserved.
 
 The default configuration and memory paths are platform-native. To reuse an existing private memory tree non-interactively, pass `--memory-root` during the first install. Do not place the memory tree in a public or automatically published directory.
 
-New installations include five optional memory-capacity settings with the current defaults and adjustment notes. Existing configuration files are never rewritten. Edit the live `config.toml`; the next MCP call reloads these Store-only limits without requiring a schema refresh:
+New installations write the block limit with its default. Existing configuration files are never rewritten; the older Store quota fields are accepted and ignored:
 
 ```toml
 [memory.limits]
-# Raise for richer profile/preferences; lower to reduce baseline context.
-fixed_page_chars = 2000
-# Raise for fewer, larger routed pages; lower to encourage earlier splitting.
-dynamic_page_chars = 5000
-# Raise to allow more topic pages; lowering never deletes existing pages.
-topics_pages = 50
-# Raise to allow more area pages; lowering never deletes existing pages.
-areas_pages = 50
-# Raise to allow more people pages; lowering never deletes existing pages.
-people_pages = 100
+# Maximum UTF-8 size of the managed block that sync writes into global rules.
+block_bytes = 8192
 ```
-
-Every value must be a positive integer. Lower limits report existing excess through Doctor and constrain later growth; they do not delete or rewrite memory. The bounded repair input is derived as twice `dynamic_page_chars`.
 
 ## Operate
 
 ```shell
+keepygaga sync
+keepygaga check
+keepygaga doctor --json
 keepygaga status
 keepygaga status --latest-version vX.Y.Z --host codex
 keepygaga repair --yes
-keepygaga doctor --json
 keepygaga uninstall --yes
 ```
 
-`status` treats the install-state file as discovery data only and reports when live host verification is still required. With the latest official release tag and current host, it returns a read-only lifecycle action: `update`, `initialize`, `activate`, `repair`, `no_op`, or `manual_review`. A missing launcher is the separate clean-install case. `repair` reconciles recorded hosts from their current configuration. `uninstall` removes only Keepygaga host wiring; it preserves the configuration and memory tree.
+`sync` writes the block only when its content changed. `check` is read-only. `doctor` adds configuration, block-size, stale-block, and watcher checks. `status` treats the install-state file as discovery data only. With the latest official release tag and current host, it returns a read-only lifecycle action: `update`, `initialize`, `activate`, `repair`, `no_op`, or `manual_review`. A missing launcher is the separate clean-install case. `repair` reconciles recorded hosts. `uninstall` removes the block, the legacy MCP and Hook registrations, and, with the last recorded host, the LaunchAgent; it preserves the configuration, the memory tree, and granted directory access.
 
-For a current-host-only update, download the newer wheel and matching `SHA256SUMS`, rehash the exact absolute wheel path, set `UV_TOOL_DIR` to the `lifecycle.tool_root` returned by planned `status` for that command, run `uv tool install --force /absolute/private/path/keepygaga-X.Y.Z-py3-none-any.whl`, then run `keepygaga install --yes --host HOST`. All hosts share the replaced runtime, so `install` also removes Keepygaga Hook commands for retired actions from every other recorded host (`sibling_hooks`). It adds nothing, so Hooks you removed stay removed, and it leaves their other Hooks, MCP registrations, and rules unchanged. Hosts whose full reconciliation is still behind are listed as `stale_hosts`; report them, and run `keepygaga repair --yes` when you intend to reconcile every recorded host.
+For a current-host-only update, download the newer wheel and matching `SHA256SUMS`, rehash the exact absolute wheel path, set `UV_TOOL_DIR` to the `lifecycle.tool_root` returned by planned `status` for that command, run `uv tool install --force /absolute/private/path/keepygaga-X.Y.Z-py3-none-any.whl`, then run `keepygaga install --yes --host HOST`. This release has no Hook command, so `install` also strips Keepygaga-owned Hook commands from every other recorded host (`sibling_hooks`) and syncs every recorded host's block. Hosts whose full reconciliation is still behind are listed as `stale_hosts`; run `keepygaga repair --yes` to reconcile them.
 
 `keepygaga upgrade` returns `manual_review` without changing anything: `uv tool upgrade` cannot discover a newer versioned Release wheel. Live installation metadata distinguishes the package manager from its source; locally downloaded archives require origin verification before runtime replacement because their metadata does not retain the official download URL. Same-version initialization and host reconciliation remain available without replacing the runtime.
 
@@ -107,13 +97,12 @@ Advanced deterministic host commands remain available as `keepygaga host setup|u
 
 ## How integration works
 
-- `keepygaga-mcp` is the stable MCP launcher used by host registrations.
-- The short managed Agent Contract contains only durable safety and routing rules.
-- The full read, convergence, mutation, conflict, and receipt protocol is delivered through negotiated MCP server instructions (modern discovery or the legacy initialize handshake).
-- Built-in Context Bootstrap and stateless Memory Route reminders are projected through each host's supported native events. Routing reminders include completion checks; there is no PostToolUse closeout Hook. Unsupported surfaces use documented fallbacks; Grok uses the managed Agent Contract for memory guidance.
-- Application, Agent Contract, Hook protocol, installer state, and memory schema versions evolve independently.
+- Every connected host already loads its global-rules file at session start and after compaction, so the block reaches every session, subagents included, with no MCP server or Hook.
+- Changes made during a session are visible from the next session.
+- The Memory Index is data inside global rules: entries stay short route labels, and the `people/` index is visible to any subagent that loads global rules.
+- Application, Agent Contract, installer state, and memory schema versions evolve independently.
 
-Configuration-level tests prove projection, preservation, idempotency, and failure boundaries. A host is live-verified only after its real client or official diagnostic confirms the `keepygaga` registration and all eight tools.
+Configuration-level tests prove projection, preservation, idempotency, and failure boundaries. A host is live-verified only after its real client loads the block.
 
 ## Development
 
@@ -122,7 +111,7 @@ uv sync
 uv run pytest -q
 uv run ruff check .
 uv run pyright
-uv run python scripts/smoke_mcp_server.py
+uv run python scripts/smoke_sync.py
 uv build
 uv run python scripts/check_distribution.py dist/*
 ```

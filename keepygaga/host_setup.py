@@ -1,3 +1,5 @@
+"""Codex host: global-rules block, Memory Root write access, and legacy cleanup."""
+
 from __future__ import annotations
 
 import json
@@ -5,22 +7,21 @@ import os
 import shutil
 import subprocess
 import sys
-from collections.abc import Mapping
+import tomllib
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import tomlkit
 from filelock import FileLock
 from filelock import Timeout as FileLockTimeout
+from tomlkit.exceptions import TOMLKitError
 
 from keepygaga import __version__
-from keepygaga import host_common as _host_common
 from keepygaga.config import KeepygagaConfig
-from keepygaga.hooks.fragments import build_fragment, retired_hooks_fragment
-from keepygaga.hooks.merge import merge_hook_fragment
 from keepygaga.host_common import (
     END_MARKER,
-    EXPECTED_ANY,
     START_MARKER,
     DuplicateJsonKeyError,
     HostSetupError,
@@ -31,61 +32,24 @@ from keepygaga.host_common import (
     ensure_regular_target,
     exclusive_backup,
     json_result,
-    load_canonical_contract,
     load_legacy_contract,
-    merge_managed_contract,
     parse_managed_block,
-    probe_keepygaga_python,
-    read_utf8,
     remove_managed_contract,
     run_captured,
     unique_json_object,
-    validate_hook_command_path,
     validate_host_source,
 )
 from keepygaga.launchers import resolve_launcher
+from keepygaga.legacy_hooks import strip_fragment, strip_owned_hooks
+from keepygaga.sync import Rendering, planned_rules, render_block, write_rules
 
-# Compatibility re-exports for callers that imported the former monolithic module.
-CONTRACT_RELATIVE_PATH = _host_common.CONTRACT_RELATIVE_PATH
-LEGACY_CONTRACT_RELATIVE_PATH = _host_common.LEGACY_CONTRACT_RELATIVE_PATH
-VERSION_PREFIX = _host_common.VERSION_PREFIX
-ManagedBlock = _host_common.ManagedBlock
-
-_EXPECTED_ANY = EXPECTED_ANY
-_atomic_write = atomic_write
-_ensure_regular_target = ensure_regular_target
-_exclusive_backup = exclusive_backup
-_json_result = json_result
-_probe_keepygaga_python = probe_keepygaga_python
-_read_utf8 = read_utf8
-_validate_hook_command_path = validate_hook_command_path
-
-
-@dataclass(frozen=True)
-class CodexHookPlan:
-    hooks_path: Path
-    hooks_original: bytes | None
-    merged: dict[str, Any]
-    smoke_command: str | None = None
-
-
-@dataclass(frozen=True)
-class CodexMcpPlan:
-    codex_home: Path
-    codex_config: Path
-    config_original: bytes | None
-    selected_python: Path
-    selected_args: tuple[str, ...]
-    selected_codex: Path
-    desired_env: dict[str, str]
-    current_payload: Mapping[str, Any] | None
-    needs_update: bool
+FULL_ACCESS = "danger-full-access"
 
 
 def _read_codex_rules_candidate(path: Path) -> tuple[bytes | None, str]:
     """Read a Codex rules candidate without changing its original bytes."""
     if path.is_symlink() or path.exists():
-        _ensure_regular_target(path)
+        ensure_regular_target(path)
     if not path.exists():
         return None, ""
     try:
@@ -120,29 +84,15 @@ def resolve_codex_agents_path(codex_home: Path) -> Path:
 
 def reconcile_codex_rules(
     codex_home: Path,
+    rendering: Rendering,
     *,
-    contract_path: Path | None = None,
-    legacy_contract_path: Path | None = None,
+    root: Path,
+    backup: bool = True,
 ) -> dict[str, object]:
-    canonical = load_canonical_contract(contract_path)
-    legacy = load_legacy_contract(legacy_contract_path)
-    target, original, existing = _select_codex_rules_candidate(codex_home)
-    merged = merge_managed_contract(
-        existing, canonical, source=str(target), legacy=legacy
+    target, original, _existing = _select_codex_rules_candidate(codex_home)
+    return write_rules(
+        target, rendering, root=root, backup=backup, expected_original=original
     )
-    verified_target, verified_original, verified_existing = (
-        _select_codex_rules_candidate(codex_home)
-    )
-    if (
-        verified_target != target
-        or verified_original != original
-        or verified_existing != existing
-    ):
-        raise HostSetupError("Codex rules candidates changed during reconciliation")
-    status, backup = _atomic_write(
-        target, merged.encode("utf-8"), expected_original=original
-    )
-    return _json_result(status, path=str(target), backup=backup)
 
 
 def _run_codex(
@@ -163,16 +113,17 @@ def _run_codex(
 
 
 def _windows_codex_desktop_candidates() -> tuple[Path, ...]:
-    if sys.platform != "win32" or not (local_app_data := os.environ.get("LOCALAPPDATA")):
+    if sys.platform != "win32" or not (
+        local_app_data := os.environ.get("LOCALAPPDATA")
+    ):
         return ()
     desktop_root = Path(local_app_data) / "OpenAI" / "Codex" / "bin"
     discovered: list[tuple[int, Path]] = []
     try:
-        desktop_candidates = [
+        for candidate in [
             desktop_root / "codex.exe",
             *desktop_root.glob("*/codex.exe"),
-        ]
-        for candidate in desktop_candidates:
+        ]:
             try:
                 discovered.append((candidate.stat().st_mtime_ns, candidate))
             except OSError:
@@ -190,13 +141,11 @@ def _windows_codex_desktop_candidates() -> tuple[Path, ...]:
 def _codex_binary_candidates(codex_binary: Path | None) -> tuple[Path, ...]:
     if codex_binary is not None:
         return (Path(os.path.abspath(codex_binary.expanduser())),)
-
     candidates: list[Path] = []
     configured = os.environ.get("CODEX_CLI_PATH")
     discovered = ([Path(configured)] if configured else []) + list(
         _windows_codex_desktop_candidates()
     )
-
     for directory in os.get_exec_path():
         if found := shutil.which("codex", path=directory):
             discovered.append(Path(found))
@@ -214,286 +163,139 @@ def _select_codex_binary(codex_binary: Path | None) -> Path:
     raise HostSetupError("Codex CLI could not be located")
 
 
-def _matching_mcp_registration(
-    payload: Mapping[str, Any],
-    command: Path,
-    args: tuple[str, ...],
-    expected_env: Mapping[str, str],
-) -> bool:
-    transport = payload.get("transport")
-    if not isinstance(transport, Mapping):
-        return False
-    return (
-        payload.get("enabled") is True
-        and transport.get("type") == "stdio"
-        and transport.get("command") == str(command)
-        and transport.get("args") == list(args)
-        and transport.get("env") == dict(expected_env)
-        and transport.get("env_vars") in (None, [])
-        and transport.get("cwd") is None
+def _read_config(path: Path) -> tuple[bytes | None, str]:
+    ensure_regular_target(path)
+    try:
+        original = path.read_bytes() if path.exists() else None
+        return original, original.decode("utf-8") if original is not None else ""
+    except (OSError, UnicodeError) as exc:
+        raise HostSetupError(f"Codex config could not be read: {path}") from exc
+
+
+def _parsed_config(text: str, path: Path) -> dict[str, Any]:
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise HostSetupError(f"Codex config is invalid TOML: {path}") from exc
+
+
+def _has_legacy_mcp(codex_home: Path) -> bool:
+    path = codex_home / "config.toml"
+    _original, text = _read_config(path)
+    servers = _parsed_config(text, path).get("mcp_servers")
+    return isinstance(servers, Mapping) and any(
+        isinstance(key, str) and key.casefold() == "keepygaga" for key in servers
     )
 
 
-def _mcp_environment(payload: Mapping[str, Any]) -> dict[str, str]:
-    transport = payload.get("transport")
-    if not isinstance(transport, Mapping):
-        raise HostSetupError("existing Keepygaga MCP transport is invalid")
-    environment = transport.get("env")
-    if environment is None:
-        return {}
-    if not isinstance(environment, Mapping) or not all(
-        isinstance(key, str) and isinstance(value, str)
-        for key, value in environment.items()
-    ):
-        raise HostSetupError("existing Keepygaga MCP environment is invalid")
-    supported = {"KEEPYGAGA_CONFIG", "KEEPYGAGA_WRITER"}
-    return {key: value for key, value in environment.items() if key in supported}
-
-
-def _ensure_replaceable_mcp(payload: Mapping[str, Any]) -> None:
-    transport = payload.get("transport")
-    if not isinstance(transport, Mapping) or transport.get("type") != "stdio":
-        raise HostSetupError(
-            "existing Keepygaga MCP registration is not stdio; resolve it manually"
-        )
-    if transport.get("env_vars") not in (None, []):
-        raise HostSetupError(
-            "existing Keepygaga MCP env_vars cannot be preserved automatically"
-        )
-    if transport.get("cwd") is not None:
-        raise HostSetupError(
-            "existing Keepygaga MCP cwd cannot be preserved automatically"
-        )
-    for field in (
-        "enabled_tools",
-        "disabled_tools",
-        "startup_timeout_sec",
-        "tool_timeout_sec",
-    ):
-        if payload.get(field) is not None:
-            raise HostSetupError(
-                f"existing Keepygaga MCP {field} cannot be preserved automatically"
-            )
-
-
-def _prepare_codex_mcp(
-    codex_home: Path,
-    config_path: Path,
-    *,
-    python: Path | None = None,
-    codex_binary: Path | None = None,
-) -> CodexMcpPlan:
-    if python is not None:
-        selected_python = Path(os.path.abspath(python.expanduser()))
-        if not selected_python.is_file():
-            raise HostSetupError(f"Keepygaga Python does not exist: {selected_python}")
-        _probe_keepygaga_python(selected_python)
-        selected_args = ("-m", "keepygaga.server")
-    else:
-        try:
-            selected_python = resolve_launcher("keepygaga-mcp")
-        except RuntimeError as exc:
-            raise HostSetupError(str(exc)) from exc
-        selected_args = ()
-    selected_codex = _select_codex_binary(codex_binary)
-
-    codex_config = codex_home / "config.toml"
-    _ensure_regular_target(codex_config)
-    config_original = codex_config.read_bytes() if codex_config.exists() else None
-
-    current = _run_codex(
-        selected_codex, codex_home, ["mcp", "get", "keepygaga", "--json"]
-    )
-    desired_env = {"KEEPYGAGA_CONFIG": str(config_path)}
-    current_payload: Mapping[str, Any] | None = None
+def _keepygaga_registered(binary: Path, codex_home: Path) -> bool:
+    current = _run_codex(binary, codex_home, ["mcp", "get", "keepygaga", "--json"])
     if current.returncode == 0:
-        try:
-            loaded_payload = json.loads(current.stdout)
-        except json.JSONDecodeError as exc:
-            raise HostSetupError(
-                "Codex returned invalid MCP registration JSON"
-            ) from exc
-        if not isinstance(loaded_payload, Mapping):
-            raise HostSetupError("Codex returned an invalid MCP registration object")
-        current_payload = loaded_payload
-        _ensure_replaceable_mcp(current_payload)
-        desired_env = _mcp_environment(current_payload)
-        desired_env["KEEPYGAGA_CONFIG"] = str(config_path)
-        if _matching_mcp_registration(
-            current_payload, selected_python, selected_args, desired_env
-        ):
-            return CodexMcpPlan(
-                codex_home=codex_home,
-                codex_config=codex_config,
-                config_original=config_original,
-                selected_python=selected_python,
-                selected_args=selected_args,
-                selected_codex=selected_codex,
-                desired_env=desired_env,
-                current_payload=current_payload,
-                needs_update=False,
-            )
-    elif "No MCP server named" not in captured_streams(current):
-        detail = captured_output(current) or "unknown Codex error"
-        raise HostSetupError(f"Codex MCP registration could not be read: {detail}")
-
-    return CodexMcpPlan(
-        codex_home=codex_home,
-        codex_config=codex_config,
-        config_original=config_original,
-        selected_python=selected_python,
-        selected_args=selected_args,
-        selected_codex=selected_codex,
-        desired_env=desired_env,
-        current_payload=current_payload,
-        needs_update=True,
-    )
+        return True
+    if "No MCP server named" in captured_streams(current):
+        return False
+    detail = captured_output(current) or "unknown Codex error"
+    raise HostSetupError(f"Codex MCP registration could not be read: {detail}")
 
 
-def _verify_unchanged_codex_mcp(plan: CodexMcpPlan) -> None:
-    current = _run_codex(
-        plan.selected_codex,
-        plan.codex_home,
-        ["mcp", "get", "keepygaga", "--json"],
-    )
-    try:
-        current_payload = json.loads(current.stdout)
-    except json.JSONDecodeError as exc:
-        raise HostSetupError(
-            "Keepygaga MCP registration changed after preflight"
-        ) from exc
-    if (
-        current.returncode != 0
-        or not isinstance(current_payload, Mapping)
-        or not _matching_mcp_registration(
-            current_payload,
-            plan.selected_python,
-            plan.selected_args,
-            plan.desired_env,
-        )
-    ):
-        raise HostSetupError("Keepygaga MCP registration changed after preflight")
-
-
-def _verify_codex_mcp_update(plan: CodexMcpPlan) -> None:
-    verified = _run_codex(
-        plan.selected_codex,
-        plan.codex_home,
-        ["mcp", "get", "keepygaga", "--json"],
-    )
-    verified_payload = json.loads(verified.stdout)
-    if verified.returncode != 0 or not isinstance(verified_payload, Mapping):
-        raise HostSetupError("Codex MCP registration could not be verified")
-    if not _matching_mcp_registration(
-        verified_payload,
-        plan.selected_python,
-        plan.selected_args,
-        plan.desired_env,
-    ):
-        raise HostSetupError(
-            "Codex MCP registration does not match the requested transport"
-        )
-
-
-def _codex_mcp_recovery(
-    plan: CodexMcpPlan, config_backup: Path | None
+def remove_codex_mcp(
+    codex_home: Path, *, codex_binary: Path | None = None
 ) -> dict[str, object]:
-    if config_backup is not None:
-        return {
-            "action": "restore_file",
-            "source": str(config_backup),
-            "destination": str(plan.codex_config),
-        }
-    if plan.current_payload is None:
-        removed = _run_codex(
-            plan.selected_codex,
-            plan.codex_home,
-            ["mcp", "remove", "keepygaga"],
-        )
-        return {
-            "action": "remove_new_registration",
-            "status": "applied" if removed.returncode == 0 else "failed",
-        }
-    return {
-        "action": "manual_restore_required",
-        "reason": "the previous registration came from outside config.toml",
-    }
-
-
-def _apply_codex_mcp_plan(plan: CodexMcpPlan) -> dict[str, object]:
-    if not plan.needs_update:
-        _verify_unchanged_codex_mcp(plan)
-        return _json_result("no_op", key="keepygaga")
-    live_config = plan.codex_config.read_bytes() if plan.codex_config.exists() else None
-    if live_config != plan.config_original:
-        raise HostSetupError(f"write conflict while updating {plan.codex_config}")
-
-    environment_arguments = [
-        value
-        for key in sorted(plan.desired_env)
-        for value in ("--env", f"{key}={plan.desired_env[key]}")
-    ]
-    config_backup = (
-        _exclusive_backup(plan.codex_config, plan.config_original)
-        if plan.config_original is not None
-        else None
-    )
-    added = _run_codex(
-        plan.selected_codex,
-        plan.codex_home,
-        [
-            "mcp",
-            "add",
-            "keepygaga",
-            *environment_arguments,
-            "--",
-            str(plan.selected_python),
-            *plan.selected_args,
-        ],
-    )
-    if added.returncode != 0:
-        detail = captured_output(added) or "unknown Codex error"
-        raise HostSetupError(f"Codex MCP registration failed: {detail}")
-    try:
-        _verify_codex_mcp_update(plan)
-    except (HostSetupError, json.JSONDecodeError) as exc:
+    """Remove the `keepygaga` MCP server an earlier release registered."""
+    config_file = codex_home / "config.toml"
+    if not _has_legacy_mcp(codex_home):
+        return json_result("no_op", key="keepygaga")
+    binary = _select_codex_binary(codex_binary)
+    if not _keepygaga_registered(binary, codex_home):
+        return json_result("no_op", key="keepygaga")
+    original, _text = _read_config(config_file)
+    backup = exclusive_backup(config_file, original) if original is not None else None
+    removed = _run_codex(binary, codex_home, ["mcp", "remove", "keepygaga"])
+    if removed.returncode != 0:
+        detail = captured_output(removed) or "unknown Codex error"
+        raise HostSetupError(f"Codex MCP removal failed: {detail}")
+    if _keepygaga_registered(binary, codex_home):
         raise HostSetupPartialError(
-            f"Codex accepted the MCP update but verification failed: {exc}",
+            "Codex accepted the MCP removal but the registration remains",
             {
-                "mcp": _json_result(
+                "mcp": json_result(
                     "applied",
                     key="keepygaga",
                     verified=False,
-                    backup=str(config_backup) if config_backup else None,
-                    recovery=_codex_mcp_recovery(plan, config_backup),
+                    backup=str(backup) if backup else None,
                 )
             },
+        )
+    return json_result(
+        "applied", key="keepygaga", backup=str(backup) if backup else None
+    )
+
+
+def _covered(root: Path, writable: object) -> bool:
+    if not isinstance(writable, list):
+        return False
+    for item in writable:
+        if not isinstance(item, str):
+            continue
+        candidate = Path(item).expanduser()
+        if candidate.is_absolute() and root.is_relative_to(candidate.resolve()):
+            return True
+    return False
+
+
+@dataclass(frozen=True)
+class FilePlan:
+    """`content` is None when the file needs no change."""
+
+    path: Path
+    original: bytes | None
+    content: bytes | None
+
+
+def _prepare_codex_access(codex_home: Path, root: Path) -> FilePlan:
+    """Add Memory Root to `sandbox_workspace_write.writable_roots` unless covered."""
+    path = codex_home / "config.toml"
+    original, text = _read_config(path)
+    parsed = _parsed_config(text, path)
+    section = parsed.get("sandbox_workspace_write", {})
+    if parsed.get("sandbox_mode") == FULL_ACCESS or (
+        isinstance(section, Mapping) and _covered(root, section.get("writable_roots"))
+    ):
+        return FilePlan(path, original, None)
+    try:
+        document = tomlkit.parse(text)
+        table = document.get("sandbox_workspace_write")
+        if table is None:
+            table = tomlkit.table()
+            document["sandbox_workspace_write"] = table
+        roots = table.get("writable_roots")
+        if roots is None:
+            roots = tomlkit.array()
+            table["writable_roots"] = roots
+        if not isinstance(roots, list):
+            raise HostSetupError(
+                f"sandbox_workspace_write.writable_roots must be an array: {path}"
+            )
+        roots.append(str(root))
+        rendered = tomlkit.dumps(document)
+    except (TOMLKitError, AttributeError, TypeError) as exc:
+        raise HostSetupError(
+            f"Codex sandbox config could not be updated: {exc}"
         ) from exc
-    return _json_result(
-        "applied",
-        key="keepygaga",
-        backup=str(config_backup) if config_backup else None,
-    )
+    return FilePlan(path, original, rendered.encode("utf-8"))
 
 
-def reconcile_codex_mcp(
-    codex_home: Path,
-    config_path: Path,
-    *,
-    python: Path | None = None,
-    codex_binary: Path | None = None,
-) -> dict[str, object]:
-    plan = _prepare_codex_mcp(
-        codex_home,
-        config_path,
-        python=python,
-        codex_binary=codex_binary,
+def _apply(plan: FilePlan) -> dict[str, object]:
+    if plan.content is None or plan.content == plan.original:
+        return json_result("no_op", path=str(plan.path))
+    status, backup = atomic_write(
+        plan.path, plan.content, expected_original=plan.original
     )
-    return _apply_codex_mcp_plan(plan)
+    return json_result(status, path=str(plan.path), backup=backup)
 
 
 def _load_codex_hooks(path: Path) -> tuple[bytes | None, dict[str, Any]]:
-    _ensure_regular_target(path)
+    ensure_regular_target(path)
     original = path.read_bytes() if path.exists() else None
     if original is None:
         return None, {}
@@ -512,151 +314,29 @@ def _load_codex_hooks(path: Path) -> tuple[bytes | None, dict[str, Any]]:
     return original, loaded
 
 
-def _prepare_codex_hooks(
-    codex_home: Path,
-    config_path: Path,
-) -> CodexHookPlan:
+def hook_launcher() -> Path | None:
     try:
-        launcher = resolve_launcher("keepygaga")
-    except RuntimeError as exc:
-        raise HostSetupError(str(exc)) from exc
-    rendered = build_fragment(
-        "codex", launcher=launcher, config_path=config_path.resolve()
+        return resolve_launcher("keepygaga")
+    except RuntimeError:
+        return None
+
+
+def _prepare_codex_hook_strip(codex_home: Path, config_path: Path) -> FilePlan:
+    path = codex_home / "hooks.json"
+    original, existing = _load_codex_hooks(path)
+    if original is None:
+        return FilePlan(path, None, None)
+    fragment = strip_fragment(
+        "codex", launcher=hook_launcher(), config_path=config_path.resolve()
     )
-    hooks_path = codex_home / "hooks.json"
-    hooks_original, existing = _load_codex_hooks(hooks_path)
     try:
-        merged = merge_hook_fragment(existing, rendered)
+        merged = strip_owned_hooks(existing, fragment)
     except Exception as exc:
         raise HostSetupError(f"Keepygaga rejected Codex hooks: {exc}") from exc
-    try:
-        smoke_command = rendered["payload"]["SessionStart"][0]["hooks"][0]["command"]
-    except (KeyError, IndexError, TypeError) as exc:
-        raise HostSetupError(
-            "Keepygaga built-in Codex context Hook command is invalid"
-        ) from exc
-    if not isinstance(smoke_command, str) or not smoke_command:
-        raise HostSetupError("Keepygaga built-in Codex context Hook command is invalid")
-    return CodexHookPlan(
-        hooks_path=hooks_path,
-        hooks_original=hooks_original,
-        merged=merged,
-        smoke_command=smoke_command,
-    )
-
-
-def _hook_smoke_command(plan: CodexHookPlan) -> tuple[str | list[str], str | None]:
-    if plan.smoke_command is None:
-        raise HostSetupError("Codex context Hook smoke command is missing")
-    if os.name == "nt":
-        command_shell = os.environ.get("COMSPEC", "cmd.exe")
-        return f'{command_shell} /C "{plan.smoke_command}"', command_shell
-    return ["/bin/sh", "-c", plan.smoke_command], None
-
-
-def _validate_hook_smoke(smoke: subprocess.CompletedProcess[str]) -> None:
-    if smoke.returncode != 0:
-        detail = captured_output(smoke, limit=500)
-        suffix = f": {detail}" if detail else ""
-        raise HostSetupError(f"Codex context Hook smoke failed{suffix}")
-    try:
-        smoke_payload = json.loads(smoke.stdout)
-    except json.JSONDecodeError as exc:
-        detail = captured_output(smoke, limit=500)
-        suffix = f": {detail}" if detail else ""
-        raise HostSetupError(
-            f"Codex context Hook smoke returned invalid JSON{suffix}"
-        ) from exc
-    if not isinstance(smoke_payload, dict):
-        raise HostSetupError("Codex context Hook smoke returned a non-object")
-    hook_output = smoke_payload.get("hookSpecificOutput")
-    if (
-        not isinstance(hook_output, dict)
-        or hook_output.get("hookEventName") != "SessionStart"
-        or not isinstance(hook_output.get("additionalContext"), str)
-    ):
-        raise HostSetupError(
-            "Codex context Hook smoke returned an invalid SessionStart payload"
-        )
-
-
-def _run_hook_smoke(plan: CodexHookPlan) -> None:
-    smoke_environment = {
-        key: value
-        for key in (
-            "APPDATA",
-            "HOME",
-            "LOCALAPPDATA",
-            "PATH",
-            "SYSTEMROOT",
-            "TEMP",
-            "TMP",
-            "TMPDIR",
-            "USERPROFILE",
-            "WINDIR",
-            "XDG_CONFIG_HOME",
-        )
-        if (value := os.environ.get(key)) is not None
-    }
-    smoke_environment["PYTHONIOENCODING"] = "utf-8"
-    command, executable = _hook_smoke_command(plan)
-    try:
-        smoke = run_captured(
-            command,
-            executable=executable,
-            timeout=15,
-            env=smoke_environment,
-            input="{}",
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise HostSetupError(f"Codex context Hook smoke could not run: {exc}") from exc
-    _validate_hook_smoke(smoke)
-
-
-def _apply_codex_hooks_plan(plan: CodexHookPlan) -> dict[str, object]:
-    live_hooks = plan.hooks_path.read_bytes() if plan.hooks_path.exists() else None
-    if live_hooks != plan.hooks_original:
-        raise HostSetupError(f"write conflict while updating {plan.hooks_path}")
-    _run_hook_smoke(plan)
-    encoded = (json.dumps(plan.merged, ensure_ascii=False, indent=2) + "\n").encode(
-        "utf-8"
-    )
-    status, backup = _atomic_write(
-        plan.hooks_path, encoded, expected_original=plan.hooks_original
-    )
-    return _json_result(status, path=str(plan.hooks_path), backup=backup, smoke="ok")
-
-
-def reconcile_codex_hooks(codex_home: Path, config_path: Path) -> dict[str, object]:
-    return _apply_codex_hooks_plan(_prepare_codex_hooks(codex_home, config_path))
-
-
-def remove_retired_codex_hooks(config_path: Path) -> dict[str, object]:
-    """Remove only Keepygaga Codex Hook commands for retired actions; add nothing."""
-    home = _resolve_codex_home(None, create=False)
-    if not home.is_dir():
-        return _json_result("no_op", path=str(home), reason="Codex home was not found")
-    lock = FileLock(str(home / ".keepygaga-host-setup.lock"), timeout=30)
-    try:
-        lock.acquire()
-    except (FileLockTimeout, OSError) as exc:
-        raise HostSetupError(f"Codex setup lock could not be acquired: {exc}") from exc
-    try:
-        return _apply_codex_hook_strip(
-            _prepare_codex_hook_strip(home, config_path, retired_only=True)
-        )
-    finally:
-        lock.release()
-
-
-def codex_wiring_current(config_path: Path) -> bool:
-    home = _resolve_codex_home(None, create=False)
-    if not home.is_dir():
-        return False
-    mcp = _prepare_codex_mcp(home, config_path.resolve())
-    hooks = _prepare_codex_hooks(home, config_path)
-    existing = json.loads(hooks.hooks_original) if hooks.hooks_original else None
-    return not mcp.needs_update and existing == hooks.merged
+    if merged == existing:
+        return FilePlan(path, original, None)
+    encoded = (json.dumps(merged, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    return FilePlan(path, original, encoded)
 
 
 def _resolve_codex_home(codex_home: Path | None, *, create: bool) -> Path:
@@ -684,36 +364,29 @@ def _resolve_codex_home(codex_home: Path | None, *, create: bool) -> Path:
     return selected_home
 
 
-def setup_codex_host(
-    config_path: Path,
-    config: KeepygagaConfig,
-    *,
-    codex_home: Path | None = None,
-    codex_binary: Path | None = None,
-) -> dict[str, object]:
-    _memory_root, doctor = validate_host_source(config_path, config)
-    selected_home = _resolve_codex_home(codex_home, create=True)
+def codex_home_path() -> Path | None:
+    home = _resolve_codex_home(None, create=False)
+    return home if home.is_dir() else None
 
-    lock = FileLock(str(selected_home / ".keepygaga-host-setup.lock"), timeout=30)
+
+def codex_wiring_current(config_path: Path, root: Path) -> bool:
+    home = codex_home_path()
+    if home is None:
+        return False
+    hooks = _prepare_codex_hook_strip(home, config_path)
+    access = _prepare_codex_access(home, root)
+    return (
+        not _has_legacy_mcp(home) and hooks.content is None and access.content is None
+    )
+
+
+def _run_steps(
+    steps: list[tuple[str, Callable[[], dict[str, object]]]],
+) -> dict[str, object]:
     components: dict[str, object] = {}
-    try:
-        lock.acquire()
-    except (FileLockTimeout, OSError) as exc:
-        raise HostSetupError(f"Codex setup lock could not be acquired: {exc}") from exc
-    try:
+    for name, step in steps:
         try:
-            hook_plan = _prepare_codex_hooks(selected_home, config_path)
-            mcp_plan = _prepare_codex_mcp(
-                selected_home,
-                config_path.resolve(),
-                codex_binary=codex_binary,
-            )
-            mcp = _apply_codex_mcp_plan(mcp_plan)
-            components["mcp"] = mcp
-            rules = reconcile_codex_rules(selected_home)
-            components["rules"] = rules
-            hooks = _apply_codex_hooks_plan(hook_plan)
-            components["hooks"] = hooks
+            components[name] = step()
         except HostSetupPartialError as exc:
             components.update(exc.components)
             raise HostSetupPartialError(str(exc), components) from exc
@@ -726,262 +399,83 @@ def setup_codex_host(
             if isinstance(exc, HostSetupError):
                 raise
             raise HostSetupError(str(exc)) from exc
+    return components
+
+
+def _locked(home: Path, action: Callable[[], dict[str, object]]) -> dict[str, object]:
+    lock = FileLock(str(home / ".keepygaga-host-setup.lock"), timeout=30)
+    try:
+        lock.acquire()
+    except (FileLockTimeout, OSError) as exc:
+        raise HostSetupError(f"Codex setup lock could not be acquired: {exc}") from exc
+    try:
+        return action()
     finally:
         lock.release()
 
-    component_statuses = {rules["status"], mcp["status"], hooks["status"]}
-    overall = "applied" if "applied" in component_statuses else "no_op"
-    return _json_result(
-        overall,
+
+def _overall(components: Mapping[str, object]) -> str:
+    applied = any(
+        isinstance(value, Mapping) and value.get("status") == "applied"
+        for value in components.values()
+    )
+    return "applied" if applied else "no_op"
+
+
+def setup_codex_host(
+    config_path: Path,
+    config: KeepygagaConfig,
+    *,
+    codex_home: Path | None = None,
+    codex_binary: Path | None = None,
+) -> dict[str, object]:
+    root = validate_host_source(config_path, config)
+    home = _resolve_codex_home(codex_home, create=True)
+    rendering = render_block(config)
+
+    def run() -> dict[str, object]:
+        hooks = _prepare_codex_hook_strip(home, config_path)
+        target, _original, _text = _select_codex_rules_candidate(home)
+        planned_rules(target, rendering, root=root)
+        return _run_steps(
+            [
+                ("mcp", lambda: remove_codex_mcp(home, codex_binary=codex_binary)),
+                ("access", lambda: _apply(_prepare_codex_access(home, root))),
+                ("rules", lambda: reconcile_codex_rules(home, rendering, root=root)),
+                ("hooks", lambda: _apply(hooks)),
+            ]
+        )
+
+    components = _locked(home, run)
+    return json_result(
+        _overall(components),
         host="codex",
         version=__version__,
-        doctor=doctor.get("status", "unknown"),
-        rules=rules,
-        mcp=mcp,
-        hooks=hooks,
+        **components,
         restart_required=True,
     )
 
 
-def _remove_unused_codex_hook_keys(
-    existing: dict[str, Any], merged: dict[str, Any], rendered: dict[str, Any]
-) -> None:
-    required = rendered.get("required_top_level", {})
-    if isinstance(required, dict):
-        for key, value in required.items():
-            if key not in existing and merged.get(key) == value:
-                merged.pop(key, None)
-    target = rendered.get("merge_target")
-    if (
-        isinstance(target, str)
-        and target not in existing
-        and merged.get(target) in ({}, [])
-    ):
-        merged.pop(target, None)
-
-
-def _prepare_codex_hook_strip(
-    codex_home: Path, config_path: Path, *, retired_only: bool = False
-) -> CodexHookPlan:
-    try:
-        launcher = resolve_launcher("keepygaga")
-    except RuntimeError as exc:
-        raise HostSetupError(str(exc)) from exc
-    fragment = build_fragment(
-        "codex", launcher=launcher, config_path=config_path.resolve(), enabled=False
-    )
-    if retired_only:
-        fragment = retired_hooks_fragment(fragment)
-    hooks_path = codex_home / "hooks.json"
-    hooks_original, existing = _load_codex_hooks(hooks_path)
-    try:
-        merged = merge_hook_fragment(existing, fragment)
-    except Exception as exc:
-        raise HostSetupError(f"Keepygaga rejected Codex hooks: {exc}") from exc
-    _remove_unused_codex_hook_keys(existing, merged, fragment)
-    return CodexHookPlan(hooks_path, hooks_original, merged)
-
-
-def _apply_codex_hook_strip(plan: CodexHookPlan) -> dict[str, object]:
-    if plan.hooks_original is None:
-        return _json_result(
-            "no_op",
-            path=str(plan.hooks_path),
-            reason="Codex hooks file was not found",
-        )
-    live_hooks = plan.hooks_path.read_bytes() if plan.hooks_path.exists() else None
-    if live_hooks != plan.hooks_original:
-        raise HostSetupError(f"write conflict while updating {plan.hooks_path}")
-    try:
-        existing = json.loads(plan.hooks_original.decode("utf-8"))
-    except (UnicodeError, json.JSONDecodeError) as exc:
-        raise HostSetupError(
-            f"Codex hooks file is invalid JSON: {plan.hooks_path}"
-        ) from exc
-    if existing == plan.merged:
-        encoded = plan.hooks_original
-    else:
-        encoded = (json.dumps(plan.merged, ensure_ascii=False, indent=2) + "\n").encode(
-            "utf-8"
-        )
-    status, backup = _atomic_write(
-        plan.hooks_path,
-        encoded,
-        expected_original=plan.hooks_original,
-    )
-    return _json_result(status, path=str(plan.hooks_path), backup=backup)
-
-
-def _prepare_codex_rules_removal(
-    codex_home: Path,
-    *,
-    legacy_contract_path: Path | None = None,
-) -> tuple[Path, bytes | None, bytes]:
-    legacy = load_legacy_contract(legacy_contract_path)
+def remove_codex_rules(codex_home: Path) -> dict[str, object]:
+    legacy = load_legacy_contract()
     target, original, existing = _select_codex_rules_candidate(codex_home)
     if original is None:
-        return target, None, b""
+        return json_result(
+            "no_op", path=str(target), reason="global rules file was not found"
+        )
     removed = remove_managed_contract(existing, source=str(target), legacy=legacy)
-    verified_target, verified_original, verified_existing = (
-        _select_codex_rules_candidate(codex_home)
+    status, backup = atomic_write(
+        target, removed.encode("utf-8"), expected_original=original
     )
-    if (
-        verified_target != target
-        or verified_original != original
-        or verified_existing != existing
-    ):
-        raise HostSetupError("Codex rules candidates changed during uninstall")
-    return target, original, removed.encode("utf-8")
+    return json_result(status, path=str(target), backup=backup)
 
 
-def _apply_codex_rules_removal(
-    plan: tuple[Path, bytes | None, bytes],
-) -> dict[str, object]:
-    target, original, content = plan
-    if original is None:
-        return _json_result(
-            "no_op",
-            path=str(target),
-            reason="global rules file was not found",
-        )
-    status, backup = _atomic_write(target, content, expected_original=original)
-    return _json_result(status, path=str(target), backup=backup)
-
-
-def remove_codex_rules(
-    codex_home: Path,
-    *,
-    legacy_contract_path: Path | None = None,
-) -> dict[str, object]:
-    return _apply_codex_rules_removal(
-        _prepare_codex_rules_removal(
-            codex_home, legacy_contract_path=legacy_contract_path
-        )
-    )
-
-
-def _prepare_codex_mcp_removal(
-    codex_home: Path,
-    *,
-    codex_binary: Path | None = None,
-) -> CodexMcpPlan:
-    selected_codex = _select_codex_binary(codex_binary)
-    codex_config = codex_home / "config.toml"
-    _ensure_regular_target(codex_config)
-    config_original = codex_config.read_bytes() if codex_config.exists() else None
-    current = _run_codex(
-        selected_codex, codex_home, ["mcp", "get", "keepygaga", "--json"]
-    )
-    current_payload: Mapping[str, Any] | None = None
-    if current.returncode == 0:
-        try:
-            loaded_payload = json.loads(current.stdout)
-        except json.JSONDecodeError as exc:
-            raise HostSetupError(
-                "Codex returned invalid MCP registration JSON"
-            ) from exc
-        if not isinstance(loaded_payload, Mapping):
-            raise HostSetupError("Codex returned an invalid MCP registration object")
-        current_payload = loaded_payload
-    elif "No MCP server named" not in captured_streams(current):
-        detail = captured_output(current) or "unknown Codex error"
-        raise HostSetupError(f"Codex MCP registration could not be read: {detail}")
-    return CodexMcpPlan(
-        codex_home=codex_home,
-        codex_config=codex_config,
-        config_original=config_original,
-        selected_python=Path(sys.executable),
-        selected_args=(),
-        selected_codex=selected_codex,
-        desired_env={},
-        current_payload=current_payload,
-        needs_update=current_payload is not None,
-    )
-
-
-def _apply_codex_mcp_removal(plan: CodexMcpPlan) -> dict[str, object]:
-    if not plan.needs_update:
-        current = _run_codex(
-            plan.selected_codex,
-            plan.codex_home,
-            ["mcp", "get", "keepygaga", "--json"],
-        )
-        if current.returncode == 0:
-            raise HostSetupError("Keepygaga MCP registration changed after preflight")
-        if "No MCP server named" not in captured_streams(current):
-            detail = captured_output(current) or "unknown Codex error"
-            raise HostSetupError(
-                f"Codex MCP registration could not be re-read: {detail}"
-            )
-        return _json_result("no_op", key="keepygaga")
-    live_config = plan.codex_config.read_bytes() if plan.codex_config.exists() else None
-    if live_config != plan.config_original:
-        raise HostSetupError(f"write conflict while updating {plan.codex_config}")
-    config_backup = (
-        _exclusive_backup(plan.codex_config, plan.config_original)
-        if plan.config_original is not None
-        else None
-    )
-    removed = _run_codex(
-        plan.selected_codex,
-        plan.codex_home,
-        ["mcp", "remove", "keepygaga"],
-    )
-    if removed.returncode != 0:
-        detail = captured_output(removed) or "unknown Codex error"
-        raise HostSetupError(f"Codex MCP removal failed: {detail}")
-    recovery: dict[str, object] = (
-        {
-            "action": "restore_file",
-            "source": str(config_backup),
-            "destination": str(plan.codex_config),
-        }
-        if config_backup is not None
-        else {
-            "action": "manual_restore_required",
-            "reason": "Keepygaga MCP registration was not removed",
-        }
-    )
-    try:
-        verified = _run_codex(
-            plan.selected_codex,
-            plan.codex_home,
-            ["mcp", "get", "keepygaga", "--json"],
-        )
-    except HostSetupError as exc:
-        raise HostSetupPartialError(
-            f"Codex accepted the MCP removal but verification failed: {exc}",
-            {
-                "mcp": _json_result(
-                    "applied",
-                    key="keepygaga",
-                    verified=False,
-                    backup=str(config_backup) if config_backup else None,
-                    recovery=recovery,
-                )
-            },
-        ) from exc
-    if verified.returncode == 0 or (
-        "No MCP server named" not in captured_streams(verified)
-    ):
-        detail = captured_output(verified) or "unknown Codex error"
-        raise HostSetupPartialError(
-            f"Codex accepted the MCP removal but verification failed: {detail}",
-            {
-                "mcp": _json_result(
-                    "applied",
-                    key="keepygaga",
-                    verified=False,
-                    backup=str(config_backup) if config_backup else None,
-                    recovery=recovery,
-                )
-            },
-        )
-    return _json_result(
-        "applied",
-        key="keepygaga",
-        backup=str(config_backup) if config_backup else None,
-    )
+def remove_codex_hooks(config_path: Path) -> dict[str, object]:
+    """Strip only Keepygaga-owned Hook commands from the default Codex home."""
+    home = codex_home_path()
+    if home is None:
+        return json_result("no_op", reason="Codex home was not found")
+    return _locked(home, lambda: _apply(_prepare_codex_hook_strip(home, config_path)))
 
 
 def uninstall_codex_host(
@@ -992,12 +486,12 @@ def uninstall_codex_host(
     codex_binary: Path | None = None,
 ) -> dict[str, object]:
     del config
-    selected_home = _resolve_codex_home(codex_home, create=False)
-    if not selected_home.exists():
-        skipped = _json_result(
-            "no_op", reason="Codex home was not found", path=str(selected_home)
+    home = _resolve_codex_home(codex_home, create=False)
+    if not home.exists():
+        skipped = json_result(
+            "no_op", reason="Codex home was not found", path=str(home)
         )
-        return _json_result(
+        return json_result(
             "no_op",
             host="codex",
             version=__version__,
@@ -1006,47 +500,26 @@ def uninstall_codex_host(
             hooks=skipped,
             restart_required=True,
         )
-    lock = FileLock(str(selected_home / ".keepygaga-host-setup.lock"), timeout=30)
-    components: dict[str, object] = {}
-    try:
-        lock.acquire()
-    except (FileLockTimeout, OSError) as exc:
-        raise HostSetupError(f"Codex setup lock could not be acquired: {exc}") from exc
-    try:
-        try:
-            hook_plan = _prepare_codex_hook_strip(selected_home, config_path)
-            mcp_plan = _prepare_codex_mcp_removal(
-                selected_home, codex_binary=codex_binary
-            )
-            rules_plan = _prepare_codex_rules_removal(selected_home)
-            components["rules"] = _apply_codex_rules_removal(rules_plan)
-            components["hooks"] = _apply_codex_hook_strip(hook_plan)
-            components["mcp"] = _apply_codex_mcp_removal(mcp_plan)
-        except HostSetupPartialError as exc:
-            components.update(exc.components)
-            raise HostSetupPartialError(str(exc), components) from exc
-        except Exception as exc:
-            if any(
-                isinstance(value, Mapping) and value.get("status") == "applied"
-                for value in components.values()
-            ):
-                raise HostSetupPartialError(str(exc), components) from exc
-            if isinstance(exc, HostSetupError):
-                raise
-            raise HostSetupError(str(exc)) from exc
-    finally:
-        lock.release()
-    rules = components["rules"]
-    mcp = components["mcp"]
-    hooks = components["hooks"]
-    component_statuses = {rules["status"], mcp["status"], hooks["status"]}
-    overall = "applied" if "applied" in component_statuses else "no_op"
-    return _json_result(
-        overall,
+
+    def run() -> dict[str, object]:
+        hooks = _prepare_codex_hook_strip(home, config_path)
+        _target, _original, existing = _select_codex_rules_candidate(home)
+        remove_managed_contract(
+            existing, source=str(_target), legacy=load_legacy_contract()
+        )
+        return _run_steps(
+            [
+                ("rules", lambda: remove_codex_rules(home)),
+                ("hooks", lambda: _apply(hooks)),
+                ("mcp", lambda: remove_codex_mcp(home, codex_binary=codex_binary)),
+            ]
+        )
+
+    components = _locked(home, run)
+    return json_result(
+        _overall(components),
         host="codex",
         version=__version__,
-        rules=rules,
-        mcp=mcp,
-        hooks=hooks,
+        **components,
         restart_required=True,
     )

@@ -1,0 +1,39 @@
+{
+  "schema_version": 4,
+  "frontmatter": {
+    "fields": [
+      "description",
+      "aliases"
+    ],
+    "legacy_readable": [
+      "name",
+      "sources"
+    ]
+  },
+  "fact_normalization": {
+    "line_pattern": "^- \\[(stated|observed)\\] (.+?)(?: \\[(\\d{4}-\\d{2}-\\d{2})\\])?$",
+    "blank_lines": "ignored",
+    "date_suffix": " [YYYY-MM-DD]",
+    "legacy_date": null
+  },
+  "admission": {
+    "preferences_basis": [
+      "stated"
+    ],
+    "profile_chars": 300
+  },
+  "block": {
+    "max_bytes": 8192,
+    "index_levels": [
+      "full",
+      "no_aliases",
+      "paths_only"
+    ]
+  },
+  "fixtures": {
+    "canonical/profile.md": "c0240eeec6d9254a636055295bb31a60c98cbb7f",
+    "canonical/preferences.md": "7290cdd32698c932cdac94d6984022f05d8d4970",
+    "legacy-sources/profile.md": "a77da3a61b3acd3d98bc2e4948bb8003388554ef",
+    "legacy-sources/preferences.md": "b96e2bb020e4c053e3fc412b4fa66b4955423c01"
+  }
+}
