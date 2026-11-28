@@ -199,6 +199,24 @@ def test_json_host_refuses_symlinked_rules_before_any_write(
     assert elsewhere.read_text(encoding="utf-8") == "theirs\n"
 
 
+def test_json_host_refuses_a_linked_config_subdirectory_before_any_write(
+    home: Path, memory_root: Path, config_file: Path, tmp_path: Path
+) -> None:
+    gemini = home / ".gemini"
+    gemini.mkdir()
+    rules = gemini / "AGENTS.md"
+    rules.write_text("mine\n", encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere"
+    _write_json(elsewhere / "mcp_config.json", {"mcpServers": {"keepygaga": {}}})
+    (gemini / "config").symlink_to(elsewhere, target_is_directory=True)
+
+    with pytest.raises(HostSetupError, match="symlink parent"):
+        host_adapters.setup_antigravity_host(config_file, config_for(memory_root))
+
+    assert rules.read_text(encoding="utf-8") == "mine\n"
+    assert _json(elsewhere / "mcp_config.json") == {"mcpServers": {"keepygaga": {}}}
+
+
 def test_grok_refuses_symlinked_rules_candidate(
     home: Path, memory_root: Path, config_file: Path, tmp_path: Path
 ) -> None:

@@ -51,7 +51,12 @@ def _delivery_checks(
     from keepygaga import watcher
     from keepygaga.host_adapters import host_rules_path
     from keepygaga.installer import recorded_hosts
-    from keepygaga.sync import block_status, render_block, rendering_summary
+    from keepygaga.sync import (
+        NOTICE_PREFIX,
+        block_status,
+        render_block,
+        rendering_summary,
+    )
 
     root = Path(config.memory.root).expanduser().resolve()
     rendering = render_block(config)
@@ -61,7 +66,7 @@ def _delivery_checks(
             "ok" if rendering.block is not None else "warning",
             "managed block fits the limit"
             if rendering.block is not None
-            else str(rendering.notice),
+            else f"{NOTICE_PREFIX} {rendering.overflow_text}",
             **rendering_summary(rendering),
         )
     ]

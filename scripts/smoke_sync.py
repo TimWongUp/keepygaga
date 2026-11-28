@@ -136,13 +136,16 @@ def main() -> int:
             ),
             encoding="utf-8",
         )
-        over = _summary(sync.sync_hosts(config_path))
+        over_result = sync.sync_hosts(config_path)
+        over = _summary(over_result)
         assert over["index"] == "over_limit", over
+        notice = over_result["hosts"]["claude-code"]["notice"]  # type: ignore[index]
         retained = _block(rules)
         assert sync.NOTICE_PREFIX in retained and "trim preferences.md" in retained
         assert "Preference number" not in retained
         assert sync.size_of(retained) <= limit
-        assert retained.replace(str(over["notice"]) + "\n\n", "", 1) == last_good
+        assert "The previous block is kept." in str(notice)
+        assert retained.replace(str(notice) + "\n\n", "", 1) == last_good
         stable = sync.sync_hosts(config_path)
         assert stable["status"] == "no_op", stable
         print("over-limit retention ok")

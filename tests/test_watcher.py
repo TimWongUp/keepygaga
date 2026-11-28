@@ -10,11 +10,17 @@ from keepygaga.host_common import HostSetupError
 
 
 class FakeLaunchd:
-    """launchctl stand-in; each command in `failing` fails once."""
+    """launchctl stand-in; each command in `failing` fails once.
+
+    `unload_lag` keeps the service visible to that many `print` calls after a
+    bootout, and bootstrap fails while the service is still loaded, as launchd does.
+    """
 
     def __init__(self) -> None:
         self.loaded = False
         self.failing: list[str] = []
+        self.unload_lag = 0
+        self._pending_unload = 0
 
     def __call__(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         command = arguments[0]
@@ -23,12 +29,18 @@ class FakeLaunchd:
             self.failing.remove(command)
             code = 5
         elif command == "bootstrap":
+            code = 37 if self._visible() else 0
             self.loaded = True
         elif command == "bootout":
             self.loaded = False
+            self._pending_unload = self.unload_lag
         elif command == "print":
-            code = 0 if self.loaded else 113
+            code = 0 if self._visible() else 113
+            self._pending_unload = max(0, self._pending_unload - 1)
         return subprocess.CompletedProcess(["launchctl", *arguments], code, "", "no")
+
+    def _visible(self) -> bool:
+        return self.loaded or self._pending_unload > 0
 
 
 @pytest.fixture
@@ -39,6 +51,7 @@ def launchd(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeLaunchd:
     monkeypatch.setattr(watcher, "supported", lambda: True)
     monkeypatch.setattr(watcher, "_domain", lambda: "gui/501")
     monkeypatch.setattr(watcher, "resolve_launcher", lambda _name: launcher)
+    monkeypatch.setattr(watcher, "UNLOAD_POLL_SECONDS", 0)
     return fake
 
 
@@ -93,6 +106,8 @@ def test_failed_first_load_removes_the_new_plist(
         watcher.install(tmp_path / "config.toml", tmp_path)
 
     assert not watcher.plist_path().exists()
+    assert not watcher.log_path().parent.exists()
+    assert not watcher.plist_path().parent.exists()
 
 
 def test_uninstall_keeps_the_plist_when_bootout_fails(
@@ -107,3 +122,40 @@ def test_uninstall_keeps_the_plist_when_bootout_fails(
     assert result["status"] == "partial_commit"
     assert result["watcher"]["status"] == "error"  # type: ignore[index]
     assert watcher.plist_path().exists()
+
+
+def test_reload_waits_until_bootout_has_finished(
+    launchd: FakeLaunchd, tmp_path: Path
+) -> None:
+    config = tmp_path / "config.toml"
+    watcher.install(config, tmp_path / "memory")
+    launchd.unload_lag = 3
+
+    assert watcher.install(config, tmp_path / "other")["status"] == "applied"
+    assert watcher.status(config, tmp_path / "other") == "current"
+
+
+def test_reload_that_never_unloads_times_out_and_restores(
+    launchd: FakeLaunchd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config, root = tmp_path / "config.toml", tmp_path / "memory"
+    watcher.install(config, root)
+    previous = watcher.plist_path().read_bytes()
+    monkeypatch.setattr(watcher, "UNLOAD_TIMEOUT_SECONDS", 0)
+    launchd.unload_lag = 10**6
+
+    with pytest.raises(HostSetupError, match="still loaded"):
+        watcher.install(config, tmp_path / "other")
+
+    assert watcher.plist_path().read_bytes() == previous
+
+
+def test_log_path_must_not_be_a_symlink(launchd: FakeLaunchd, tmp_path: Path) -> None:
+    log = watcher.log_path()
+    log.parent.mkdir(parents=True)
+    log.symlink_to(tmp_path / "elsewhere.log")
+
+    with pytest.raises(HostSetupError, match="symlink"):
+        watcher.install(tmp_path / "config.toml", tmp_path)
+
+    assert not watcher.plist_path().exists()

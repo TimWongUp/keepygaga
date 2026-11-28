@@ -159,6 +159,35 @@ def test_install_is_partial_when_a_sibling_cleanup_fails(tmp_path: Path) -> None
     assert exit_code == 1
 
 
+def test_install_counts_a_warning_that_wrote_as_a_change(
+    tmp_path: Path, monkeypatch
+) -> None:
+    state = tmp_path / "install-state.json"
+    state.write_text(
+        json.dumps(
+            {
+                "schema_version": installer.INSTALLER_SCHEMA_VERSION,
+                "hosts": {"claude-code": {"reconciled_version": "0.0.1"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    memory = tmp_path / "agents-memory"
+    installer.install(tmp_path / "seed.toml", memory, ["hermes"])
+
+    def call(host: str, action: str, *_args: object) -> dict[str, object]:
+        if action == "remove_hooks":
+            raise HostSetupError("sibling cleanup failed")
+        return {"status": "warning", "access": {"status": "warning", "written": True}}
+
+    monkeypatch.setattr(installer, "state_path", lambda *_args: state)
+    monkeypatch.setattr(installer, "_call_host", call)
+
+    result = installer.install(tmp_path / "seed.toml", memory, ["codex"])
+
+    assert result["status"] == "partial_commit"
+
+
 def test_uninstall_preserves_config_and_memory(tmp_path: Path, monkeypatch) -> None:
     config_path = tmp_path / "config.toml"
     memory_root = tmp_path / "agents-memory"

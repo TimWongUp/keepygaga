@@ -49,23 +49,24 @@ class Rendering:
     overflow: tuple[int, str, int] | None = None
 
     @property
-    def notice(self) -> str | None:
-        """The notice shown when the previous block is kept."""
-        return notice_text(self, kept=True) if self.overflow else None
+    def overflow_text(self) -> str | None:
+        """Why the memory does not fit; each host's notice adds what it kept."""
+        if self.overflow is None:
+            return None
+        size, culprit, culprit_size = self.overflow
+        return (
+            f"memory needs {size} bytes, {size - self.limit} over the {self.limit}-byte"
+            f" limit; trim {culprit} ({culprit_size} bytes)."
+        )
+
+
+KEPT = "The previous block is kept."
+OMITTED = "Memory sections are omitted until it fits."
+MEMORY_HEADINGS = ("## Profile", "## Preferences", "## Memory Index")
 
 
 def notice_text(rendering: Rendering, *, kept: bool) -> str:
-    assert rendering.overflow is not None
-    size, culprit, culprit_size = rendering.overflow
-    outcome = (
-        "The previous block is kept."
-        if kept
-        else "Memory sections are omitted until it fits."
-    )
-    return (
-        f"{NOTICE_PREFIX} memory needs {size} bytes, {size - rendering.limit} over the "
-        f"{rendering.limit}-byte limit; trim {culprit} ({culprit_size} bytes). {outcome}"
-    )
+    return f"{NOTICE_PREFIX} {rendering.overflow_text} {KEPT if kept else OMITTED}"
 
 
 def notice_reserve(limit: int) -> int:
@@ -175,6 +176,18 @@ def _with_notice(block: str, notice: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _has_memory(block: str) -> bool:
+    # A Contract-only block written during an earlier overflow is not worth keeping.
+    return any(line in MEMORY_HEADINGS for line in block.split("\n"))
+
+
+def notice_in(content: bytes | str) -> str | None:
+    text = content.decode("utf-8") if isinstance(content, bytes) else content
+    return next(
+        (line for line in text.split("\n") if line.startswith(NOTICE_PREFIX)), None
+    )
+
+
 def desired_block(
     rendering: Rendering, existing: str | None, *, root: Path
 ) -> str | None:
@@ -184,7 +197,11 @@ def desired_block(
     version, contract = _contract_lines(root)
     candidates = []
     current_version = f"{VERSION_PREFIX}{CONTRACT_VERSION} -->"
-    if existing is not None and existing.split("\n")[1:2] == [current_version]:
+    if (
+        existing is not None
+        and existing.split("\n")[1:2] == [current_version]
+        and _has_memory(existing)
+    ):
         candidates.append(_with_notice(existing, notice_text(rendering, kept=True)))
     omitted = notice_text(rendering, kept=False)
     candidates.append(_with_notice(_assemble(version, contract, []), omitted))
@@ -237,7 +254,13 @@ def write_rules(
     status, backup_path = atomic_write(
         path, content, expected_original=original, backup=backup
     )
-    return json_result(status, path=str(path), backup=backup_path)
+    notice = notice_in(content) if rendering.overflow else None
+    return json_result(
+        status,
+        path=str(path),
+        backup=backup_path,
+        **({"notice": notice} if notice else {}),
+    )
 
 
 def block_status(path: Path, rendering: Rendering, *, root: Path) -> str:
@@ -257,8 +280,8 @@ def rendering_summary(rendering: Rendering) -> dict[str, object]:
         "limit": rendering.limit,
         "index": rendering.index,
     }
-    if rendering.notice is not None:
-        summary["notice"] = rendering.notice
+    if rendering.overflow_text is not None:
+        summary["overflow"] = rendering.overflow_text
     return summary
 
 

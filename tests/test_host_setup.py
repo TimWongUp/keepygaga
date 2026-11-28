@@ -11,6 +11,7 @@ import pytest
 from keepygaga import host_setup
 from keepygaga.host_common import (
     HostSetupError,
+    HostSetupPartialError,
     merge_managed_contract,
     remove_managed_contract,
 )
@@ -291,6 +292,29 @@ def test_access_warns_when_the_codex_sandbox_is_read_only(
     assert host_setup._overall({"access": first, "rules": {"status": "applied"}}) == (
         "warning"
     )
+
+
+def test_read_only_write_then_failure_is_a_partial_commit(
+    tmp_path: Path,
+    memory_root: Path,
+    config_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = _codex_home(tmp_path)
+    (home / "config.toml").write_text('sandbox_mode = "read-only"\n', encoding="utf-8")
+
+    def fail(*_args: object, **_kwargs: object) -> dict[str, object]:
+        raise HostSetupError("rules write failed")
+
+    monkeypatch.setattr(host_setup, "reconcile_codex_rules", fail)
+
+    with pytest.raises(HostSetupPartialError) as raised:
+        host_setup.setup_codex_host(
+            config_file, config_for(memory_root), codex_home=home
+        )
+
+    access = raised.value.components["access"]
+    assert access["status"] == "warning" and access["written"] is True  # type: ignore[index]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="shell-script fake Codex is POSIX-only")

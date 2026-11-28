@@ -130,11 +130,12 @@ def test_over_limit_keeps_last_good_block_with_notice(
     first = sync.write_rules(rules, over, root=memory_root, backup=False)
     again = sync.write_rules(rules, over, root=memory_root, backup=False)
 
-    assert over.block is None and over.notice is not None
-    assert "trim preferences.md" in over.notice
+    notice = str(first["notice"])
+    assert over.block is None and "trim preferences.md" in notice
+    assert notice == sync.notice_text(over, kept=True) == again["notice"]
     retained = rules.read_text(encoding="utf-8")
     assert first["status"] == "applied" and again["status"] == "no_op"
-    assert retained.replace(over.notice + "\n\n", "", 1) == last_good
+    assert retained.replace(notice + "\n\n", "", 1) == last_good
     assert sync.size_of(retained) <= limit
     assert sync.block_status(rules, over, root=memory_root) == "current"
     assert "The previous block is kept." in retained
@@ -173,12 +174,15 @@ def test_over_limit_without_previous_block_writes_contract_and_notice(
     rendering = sync.render_block(config_for(memory_root, block_bytes=full.size - 50))
     rules = tmp_path / "AGENTS.md"
 
-    sync.write_rules(rules, rendering, root=memory_root, backup=False)
+    first = sync.write_rules(rules, rendering, root=memory_root, backup=False)
+    second = sync.write_rules(rules, rendering, root=memory_root, backup=False)
 
     text = rules.read_text(encoding="utf-8")
-    assert "## Agent Contract" in text and sync.NOTICE_PREFIX in text
-    assert "Memory sections are omitted until it fits." in text
-    assert "## Profile" not in text
+    assert "## Agent Contract" in text and "## Profile" not in text
+    omitted = sync.notice_text(rendering, kept=False)
+    assert first["notice"] == second["notice"] == omitted and omitted in text
+    assert second["status"] == "no_op"
+    assert sync.block_status(rules, rendering, root=memory_root) == "current"
 
 
 def test_nothing_is_written_when_even_the_contract_is_too_large(

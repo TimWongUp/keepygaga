@@ -12,14 +12,24 @@ import os
 import plistlib
 import subprocess
 import sys
+import time
 from pathlib import Path
 
-from keepygaga.host_common import HostSetupError, atomic_write, json_result
+from keepygaga.host_common import (
+    HostSetupError,
+    atomic_write,
+    ensure_regular_target,
+    ensure_safe_parent,
+    json_result,
+)
 from keepygaga.launchers import resolve_launcher
 from keepygaga.paths import DYNAMIC_DIRS
 
 LABEL = "io.github.timwongup.keepygaga.sync"
 FALLBACK_INTERVAL_SECONDS = 300
+# `launchctl bootout` can return before launchd has removed the service.
+UNLOAD_TIMEOUT_SECONDS = 10.0
+UNLOAD_POLL_SECONDS = 0.1
 
 
 def supported() -> bool:
@@ -85,6 +95,45 @@ def _run(action: str, *arguments: str) -> None:
         raise HostSetupError(f"launchctl {action} failed: {detail}")
 
 
+def _unloaded() -> bool:
+    """Wait up to UNLOAD_TIMEOUT_SECONDS for launchd to drop the service."""
+    deadline = time.monotonic() + UNLOAD_TIMEOUT_SECONDS
+    while _loaded():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(UNLOAD_POLL_SECONDS)
+    return True
+
+
+def _bootout() -> None:
+    _run("bootout", f"{_domain()}/{LABEL}")
+    if not _unloaded():
+        raise HostSetupError(
+            f"LaunchAgent was still loaded {UNLOAD_TIMEOUT_SECONDS:g}s after bootout"
+        )
+
+
+def _prepare_log() -> list[Path]:
+    """Create the log directory; return the directories this call created."""
+    log = log_path()
+    ensure_safe_parent(log)
+    ensure_regular_target(log)
+    missing = [parent for parent in log.parents if not parent.exists()]
+    log.parent.mkdir(parents=True, exist_ok=True)
+    return missing
+
+
+def _remove_dirs(created: list[Path]) -> None:
+    """Remove directories this install created, deepest first, if still empty."""
+    for directory in sorted(
+        set(created), key=lambda item: len(item.parts), reverse=True
+    ):
+        try:
+            directory.rmdir()
+        except OSError:
+            continue
+
+
 def _restore(path: Path, previous: bytes | None, *, was_loaded: bool) -> str:
     """Put the previous plist and service back after a failed reload."""
     try:
@@ -92,7 +141,7 @@ def _restore(path: Path, previous: bytes | None, *, was_loaded: bool) -> str:
             path.unlink(missing_ok=True)
             return "removed the new plist"
         atomic_write(path, previous, backup=False)
-        if was_loaded and not _loaded():
+        if was_loaded and _unloaded():
             _run("bootstrap", _domain(), str(path))
         return "restored the previous LaunchAgent"
     except (HostSetupError, OSError) as exc:
@@ -109,17 +158,20 @@ def install(config_path: Path, root: Path) -> dict[str, object]:
         raise HostSetupError(str(exc)) from exc
     content = plist_bytes(config_path, root, launcher)
     previous = path.read_bytes() if path.is_file() else None
-    log_path().parent.mkdir(parents=True, exist_ok=True)
+    plist_dirs = [parent for parent in path.parents if not parent.exists()]
+    created = _prepare_log() + plist_dirs
     status, _backup = atomic_write(path, content, backup=False)
     loaded = _loaded()
     if status == "no_op" and loaded:
         return json_result("no_op", path=str(path), label=LABEL, log=str(log_path()))
     try:
         if loaded:
-            _run("bootout", f"{_domain()}/{LABEL}")
+            _bootout()
         _run("bootstrap", _domain(), str(path))
     except HostSetupError as exc:
         restored = _restore(path, previous, was_loaded=loaded)
+        if previous is None:
+            _remove_dirs(created)
         raise HostSetupError(
             f"LaunchAgent could not be loaded: {exc}; {restored}"
         ) from exc
@@ -133,7 +185,7 @@ def uninstall() -> dict[str, object]:
     loaded = _loaded()
     if loaded:
         # Keep the plist when launchd still runs it, so a retry can unload it.
-        _run("bootout", f"{_domain()}/{LABEL}")
+        _bootout()
     existed = path.exists()
     if existed:
         path.unlink()

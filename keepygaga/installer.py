@@ -495,12 +495,9 @@ def install(
         config_result.get("status") == "applied"
         or initialized.get("status") == "applied"
         or any(
-            isinstance(value, Mapping)
-            and value.get("status") in {"applied", "partial_commit"}
-            for value in (
-                *results.values(),
-                *sibling_hooks.values(),
-                *delivery.values(),
+            map(
+                _wrote,
+                (*results.values(), *sibling_hooks.values(), *delivery.values()),
             )
         )
     )
@@ -528,6 +525,20 @@ def install(
             else {}
         ),
     }
+
+
+def _wrote(value: object) -> bool:
+    """Applied, partial, or a warning whose components still wrote a file."""
+    if not isinstance(value, Mapping):
+        return False
+    status = value.get("status")
+    if status in {"applied", "partial_commit"}:
+        return True
+    return status == "warning" and any(
+        isinstance(part, Mapping)
+        and (part.get("written") is True or part.get("status") == "applied")
+        for part in value.values()
+    )
 
 
 def _statuses(parts: Iterable[object]) -> set[str]:

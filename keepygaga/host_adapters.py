@@ -175,6 +175,8 @@ def _resolve_home(
 
 
 def _load_json_object(path: Path) -> tuple[bytes | None, dict[str, Any]]:
+    # Refuse linked subdirectories such as ~/.gemini/config before any write.
+    ensure_safe_parent(path)
     ensure_regular_target(path)
     if not path.exists():
         return None, {}
@@ -201,6 +203,7 @@ def _json_bytes(value: Mapping[str, Any]) -> bytes:
 def _load_yaml_object(path: Path) -> tuple[bytes | None, dict[str, Any]]:
     from ruamel.yaml.error import YAMLError
 
+    ensure_safe_parent(path)
     ensure_regular_target(path)
     if not path.exists():
         return None, {}
