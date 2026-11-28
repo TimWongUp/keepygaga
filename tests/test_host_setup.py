@@ -283,8 +283,11 @@ def test_access_warns_when_the_codex_sandbox_is_read_only(
     assert first["status"] == "warning" and first["written"] is True
     assert second["status"] == "warning" and second["written"] is False
     assert "read-only" in str(first["message"])
-    text = config.read_text(encoding="utf-8")
-    assert text.startswith('sandbox_mode = "read-only"\n') and str(memory_root) in text
+    import tomllib
+
+    parsed = tomllib.loads(config.read_text(encoding="utf-8"))
+    assert parsed["sandbox_mode"] == "read-only"
+    assert parsed["sandbox_workspace_write"]["writable_roots"] == [str(memory_root)]
     assert host_setup._overall({"access": first, "rules": {"status": "applied"}}) == (
         "warning"
     )
