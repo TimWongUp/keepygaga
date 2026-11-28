@@ -6,6 +6,7 @@ import pytest
 
 from keepygaga import sync
 from keepygaga.host_common import HostSetupError, parse_managed_block
+from keepygaga.version import CONTRACT_VERSION
 from tests.conftest import config_for, write_page
 
 
@@ -38,7 +39,9 @@ def test_block_renders_contract_home_pages_and_grouped_index(memory_root: Path) 
     assert rendering.index == "full"
     block = rendering.block
     assert block is not None
-    assert block.startswith("<!-- KEEPYGAGA:START -->\n<!-- KEEPYGAGA:CONTRACT:9 -->\n")
+    assert block.startswith(
+        f"<!-- KEEPYGAGA:START -->\n<!-- KEEPYGAGA:CONTRACT:{CONTRACT_VERSION} -->\n"
+    )
     assert block.endswith("<!-- KEEPYGAGA:END -->\n")
     order = ["## Agent Contract", "## Profile", "## Preferences", "## Memory Index"]
     assert [block.index(heading) for heading in order] == sorted(

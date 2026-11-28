@@ -28,7 +28,7 @@ Core memory contains `profile.md`, `preferences.md`, and direct pages below `top
 
 The block never exceeds 8 KB of UTF-8 (`[memory.limits] block_bytes`). When memory grows past it, `sync` first drops index aliases, then descriptions. If the block still does not fit, the last block that fit stays in place with one notice line naming the page to trim and the overflow in bytes; accepted blocks always leave room for that line. `keepygaga check` reports format problems; a malformed page is reported, never blocked, and never hides the other pages.
 
-Host-native memories can continue to own host-specific conversation recall and project learning. Keepygaga owns stable facts about the user that hold across projects and Agents. Host global rules hold host-only practices and safety and authorization red lines. Project documents hold project commands, terms, and decisions.
+Host-native memories can continue to own host-specific conversation recall and project learning. Keepygaga owns stable facts about the user that hold across projects and Agents. Personal preferences are how to address them, language, tone, and reply format. Host global rules hold how Agents work (working methods, boundaries, and output standards, with the shared part kept in sync across hosts) and the safety and authorization red lines. Project documents hold project commands, terms, and decisions.
 
 ## Install
 

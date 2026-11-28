@@ -49,8 +49,7 @@ def _delivery_checks(
     config_path: Path, config: KeepygagaConfig
 ) -> list[dict[str, object]]:
     from keepygaga import watcher
-    from keepygaga.host_adapters import host_rules_path
-    from keepygaga.installer import recorded_hosts
+    from keepygaga.installer import delivery_rules_path, recorded_hosts
     from keepygaga.sync import (
         NOTICE_PREFIX,
         block_status,
@@ -74,7 +73,7 @@ def _delivery_checks(
     blocks: dict[str, str] = {}
     for host in hosts:
         try:
-            path = host_rules_path(host)
+            path = delivery_rules_path(config_path, host)
         except (HostSetupError, OSError):
             # One unreadable host home must not hide the others.
             blocks[host] = "conflict"

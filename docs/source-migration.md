@@ -22,16 +22,16 @@ This step is complete when every possible injection source for the selected Memo
 Extract only durable candidates:
 
 - Profile: identity, background, profession, location, and long-lived roles expected to remain useful in three months.
-- Preference: response, workflow, formatting, toolchain, and retrieval preferences intended for every connected Agent.
+- Preference: how to address the user, language, tone, and reply format intended for every connected Agent.
 
-Exclude generic safety rules, host protocols, tool routing, project instructions, current task state, secrets, complete sensitive identifiers, the Keepygaga managed block, conversation history, and host-native memory.
+Exclude working methods (Git and delivery, tests, review, release, and how to write skills), generic safety rules, host protocols, tool routing, project instructions, current task state, secrets, complete sensitive identifiers, the Keepygaga managed block, conversation history, and host-native memory.
 
 For each remaining meaning, ask the user to confirm that it is true and current, then choose exactly one owner:
 
 1. `profile.md` or `preferences.md` when the meaning should follow the user across Agents.
 2. One named host's exact effective global-rules path when it should constrain only that Agent.
 
-Prose style, code style, formatting, and toolchain do not decide scope. Ask when the user's statement does not establish whether a requirement is cross-Agent or host-specific. Project instructions remain in the project Authority and never become a third owner.
+Working methods, boundaries, and output standards belong in host global rules, and the shared part stays in sync across hosts. Ask when a statement establishes neither a personal preference nor a working method. Project instructions remain in the project Authority and never become a third owner.
 
 Show one concise plan before mutation:
 

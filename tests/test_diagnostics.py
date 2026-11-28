@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 
-from keepygaga import host_adapters, installer, watcher
+from keepygaga import host_adapters, installer, sync, watcher
 from keepygaga.diagnostics import run_doctor
 from keepygaga.host_common import HostSetupError
 from tests.conftest import write_page
@@ -91,6 +92,12 @@ def test_doctor_keeps_checking_hosts_after_one_host_fails(
 ) -> None:
     config = tmp_path / "config.toml"
     installer.install(config, tmp_path / "memory", ["hermes", "grok"])
+    # No recorded path: doctor resolves each home, and one failure must not hide the rest.
+    state_path = installer.state_path(config)
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    for record in state["hosts"].values():
+        record.pop("rules_path", None)
+    state_path.write_text(json.dumps(state), encoding="utf-8")
     real = host_adapters.host_rules_path
 
     def broken(host: str) -> Path | None:
@@ -107,3 +114,43 @@ def test_doctor_keeps_checking_hosts_after_one_host_fails(
     if watcher.supported():
         details = _check(payload, "watcher")["details"]
         assert details["log"] == str(watcher.log_path())  # type: ignore[index]
+
+
+def test_sync_and_doctor_use_recorded_rules_path_not_symlink_config_dir(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = tmp_path / "config.toml"
+    memory = tmp_path / "memory"
+    installer.install(config, memory, ["claude-code"])
+    real = home / ".claude" / "CLAUDE.md"
+    assert installer._load_state(config)["hosts"]["claude-code"]["rules_path"] == str(
+        real
+    )
+
+    decoy = tmp_path / "decoy.md"
+    decoy.write_text("untouched\n", encoding="utf-8")
+    custom = home / ".claude_personal"
+    custom.mkdir()
+    (custom / "CLAUDE.md").symlink_to(decoy)
+    settings = home / ".claude" / "settings.json"
+    if settings.is_file():
+        (custom / "settings.json").symlink_to(settings)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(custom))
+    write_page(memory, "topics/tea.md", "- [stated] Oolong.")
+
+    assert host_adapters.host_rules_path("claude-code") == custom / "CLAUDE.md"
+    result = sync.sync_hosts(config)
+    hosts = result["hosts"]
+    assert isinstance(hosts, dict)
+    assert hosts["claude-code"]["status"] == "applied"  # type: ignore[index]
+    assert decoy.read_text(encoding="utf-8") == "untouched\n"
+    assert "topics/tea.md" in real.read_text(encoding="utf-8")
+
+    payload = run_doctor(config)
+    assert _check(payload, "host_blocks")["details"] == {
+        "hosts": {"claude-code": "current"}
+    }
+    reported = installer.status(config)
+    reported_hosts = reported["hosts"]
+    assert isinstance(reported_hosts, dict)
+    assert reported_hosts["claude-code"]["block"] == "current"  # type: ignore[index]

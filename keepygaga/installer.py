@@ -394,6 +394,59 @@ def _host_state(host: str) -> dict[str, object]:
     }
 
 
+def _stored_rules_path(previous: object) -> str | None:
+    if not isinstance(previous, Mapping):
+        return None
+    raw = previous.get("rules_path")
+    if isinstance(raw, str) and Path(raw).is_absolute():
+        return raw
+    return None
+
+
+def _host_record(host: str, previous: object) -> dict[str, object]:
+    """Version fields plus the rules path captured the first time it is known."""
+    record = _host_state(host)
+    stored = _stored_rules_path(previous)
+    if stored is None:
+        from keepygaga.host_adapters import host_rules_path
+
+        resolved = host_rules_path(host)
+        if resolved is not None:
+            stored = str(resolved)
+    if stored is not None:
+        record["rules_path"] = stored
+    return record
+
+
+def _recorded_rules_path(config_path: Path, host: str) -> Path | None:
+    hosts = _load_state(config_path).get("hosts", {})
+    if not isinstance(hosts, Mapping):
+        return None
+    stored = _stored_rules_path(hosts.get(host))
+    return Path(stored) if stored is not None else None
+
+
+def delivery_rules_path(config_path: Path, host: str) -> Path | None:
+    """Rules file for sync, doctor, and the block state in status.
+
+    A path recorded at install wins. Current environment resolution is only
+    the fallback for a host record that does not have one yet.
+    """
+    recorded = _recorded_rules_path(config_path, host)
+    if recorded is not None:
+        return recorded
+    from keepygaga.host_adapters import host_rules_path
+
+    return host_rules_path(host)
+
+
+def _reconciliation_current(recorded: object, host: str) -> bool:
+    if not isinstance(recorded, Mapping):
+        return False
+    expected = _host_state(host)
+    return all(recorded.get(key) == value for key, value in expected.items())
+
+
 def _remove_sibling_hooks(
     hosts: Sequence[str], config_path: Path, config: KeepygagaConfig
 ) -> dict[str, object]:
@@ -471,7 +524,7 @@ def install(
                     },
                 ) from exc
             raise
-        state_hosts[host] = _host_state(host)
+        state_hosts[host] = _host_record(host, state_hosts.get(host))
         try:
             state_snapshot = _write_state(
                 config_path,
@@ -505,7 +558,7 @@ def install(
     stale_hosts = [
         host
         for host, recorded in state_hosts.items()
-        if host in SUPPORTED_HOSTS and recorded != _host_state(host)
+        if host in SUPPORTED_HOSTS and not _reconciliation_current(recorded, host)
     ]
     return {
         "status": _install_status(changed, results, sibling_hooks, delivery),
@@ -684,12 +737,18 @@ def _memory_root(config: KeepygagaConfig) -> Path:
     return Path(config.memory.root).expanduser().resolve()
 
 
-def _block_status(host: str, config: KeepygagaConfig) -> str:
-    from keepygaga.host_adapters import host_rules_path
+def _block_status(
+    host: str, config: KeepygagaConfig, config_path: Path | None = None
+) -> str:
     from keepygaga.sync import block_status, render_block
 
     try:
-        path = host_rules_path(host)
+        if config_path is None:
+            from keepygaga.host_adapters import host_rules_path
+
+            path = host_rules_path(host)
+        else:
+            path = delivery_rules_path(config_path, host)
         if path is None:
             return "missing"
         return block_status(path, render_block(config), root=_memory_root(config))
@@ -858,8 +917,7 @@ def _configured_lifecycle(
     drift = _host_drift(host_status)
     if drift is not None:
         return _lifecycle_result(base, *drift)
-    expected_host_state = _host_state(host)
-    if any(host_state.get(key) != value for key, value in expected_host_state.items()):
+    if not _reconciliation_current(host_state, host):
         return _lifecycle_result(
             base,
             "repair",
@@ -932,7 +990,11 @@ def status(
         selected: {
             "recorded": selected in hosts,
             "block": (
-                block := _block_status(selected, config) if ready else "unchecked"
+                block := (
+                    _block_status(selected, config, config_path)
+                    if ready
+                    else "unchecked"
+                )
             ),
             "wiring": (
                 _wiring_status(selected, config_path, config)

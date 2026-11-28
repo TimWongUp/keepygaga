@@ -285,10 +285,12 @@ def rendering_summary(rendering: Rendering) -> dict[str, object]:
     return summary
 
 
-def _sync_host(host: str, rendering: Rendering, root: Path) -> dict[str, object]:
-    from keepygaga.host_adapters import host_rules_path
+def _sync_host(
+    config_path: Path, host: str, rendering: Rendering, root: Path
+) -> dict[str, object]:
+    from keepygaga.installer import delivery_rules_path
 
-    path = host_rules_path(host)
+    path = delivery_rules_path(config_path, host)
     if path is None:
         return json_result("skipped", reason=f"{host} home was not found")
     return write_rules(path, rendering, root=root, backup=False)
@@ -312,7 +314,7 @@ def sync_hosts(config_path: Path, hosts: list[str] | None = None) -> dict[str, o
             rendering = render_block(config)
             for host in selected:
                 try:
-                    results[host] = _sync_host(host, rendering, root)
+                    results[host] = _sync_host(config_path, host, rendering, root)
                 except (HostSetupError, OSError) as exc:
                     results[host] = json_result("error", message=str(exc))
     except FileLockTimeout as exc:

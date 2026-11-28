@@ -52,7 +52,7 @@ When `lifecycle.action` is `initialize`, ask once for:
 - the initial durable Profile and Preferences content; and
 - the unique source of each extracted global-rule meaning.
 
-Extract initialization candidates from the current host's effective global-rules entry before asking for missing information. `profile.md` owns durable identity and background. `preferences.md` owns stable preferences intended for every connected Agent. A host-specific rule stays in that host's effective global-rules entry. Project rules stay in the project Authority. When scope is unclear, ask whether the meaning is cross-Agent or host-specific; one meaning has one owner.
+Extract initialization candidates from the current host's effective global-rules entry before asking for missing information. `profile.md` owns durable identity and background. `preferences.md` owns personal preferences: how to address the user, language, tone, and reply format. Working methods, boundaries, and output standards belong in host global rules, and the shared part stays in sync across hosts. A rule that constrains only one host stays in that host's effective global-rules entry. Project rules stay in the project Authority. When scope is unclear, ask; one meaning has one owner.
 
 If initialization or a concrete duplicate requires moving meanings between Home Pages and global rules, follow [Home Page source migration](source-migration.md). That is an exception branch, not part of a routine update, activation, repair, or `no_op` run.
 
