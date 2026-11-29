@@ -4,7 +4,7 @@ import re
 from pathlib import PurePosixPath
 
 FIXED_PATHS = ("profile.md", "preferences.md")
-DYNAMIC_DIRS = ("topics", "areas", "people")
+DYNAMIC_DIRS = ("topics", "areas")
 DYNAMIC_STEM_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 
 
@@ -27,6 +27,6 @@ def canonical_memory_path(value: str) -> str:
     ):
         return value
     raise ValueError(
-        "path must be a fixed memory file or one direct topics/areas/people "
+        "path must be a fixed memory file or one direct topics/areas "
         f"Markdown child with a lowercase kebab-case stem: {value}"
     )

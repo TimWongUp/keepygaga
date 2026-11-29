@@ -5,6 +5,7 @@
 - Supersedes: ADR 0001, ADR 0004
 - Amends: ADR 0003 (MCP server and Hooks), ADR 0005 (who writes the Fact date)
 - Amended: 2026-11-28 — working methods belong to host global rules, not Preferences.
+- Amended: 2026-11-29 — people scope folded into topics/people.md (ADR 0007).
 
 ## Context
 

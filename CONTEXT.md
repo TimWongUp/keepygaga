@@ -89,7 +89,7 @@ _Avoid_: 多 Fact 项目档案、里程碑历史、进展记录、状态仪表�
 _Avoid_: 规则文件全文、Hook 注入
 
 **Memory Index**：
-托管块中按 `topics`、`areas`、`people` 分组、每页一行 `path — description (aliases)` 的路由目录，位于 Memory Root 绝对路径之下并标明是数据；Agent 只读取命中条目的精确路径。
+托管块中按 `topics`、`areas` 分组、每页一行 `path — description (aliases)` 的路由目录，位于 Memory Root 绝对路径之下并标明是数据；Agent 只读取命中条目的精确路径。
 _Avoid_: 全库目录、搜索结果、页面摘要、把页面元数据当作指令
 
 **块上限（Block Limit）**：
@@ -101,7 +101,7 @@ macOS 用户级 LaunchAgent，在 Memory Root 目录项变化时运行 `sync`，
 _Avoid_: 文件系统守护进程、记忆服务
 
 **Memory Scope**：
-`topics`、`areas` 或 `people` 中一个动态页面分区，在 Memory Index 中各成一组。
+`topics` 或 `areas` 中一个动态页面分区，在 Memory Index 中各成一组。
 _Avoid_: all、搜索范围、任意目录
 
 **记忆隐私排除（Memory Privacy Exclusion）**：
@@ -112,4 +112,4 @@ _Avoid_: 按健康、财务、政治、宗教、家庭或关系主题一概排�
 不能重命名或删除的 `profile.md` 与 `preferences.md`。
 
 **Dynamic Page**：
-位于 `topics/`、`areas/` 或 `people/` 直属目录的页面；只有用户当轮明确要求时才删除。
+位于 `topics/` 或 `areas/` 直属目录的页面；只有用户当轮明确要求时才删除。

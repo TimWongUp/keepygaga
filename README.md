@@ -22,7 +22,7 @@ The product has three deliberately separate surfaces:
 
 Keepygaga needs no database, embeddings, MCP server, Hooks, or source checkout. Obsidian is the recommended human interface, not a runtime dependency.
 
-Core memory contains `profile.md`, `preferences.md`, and direct pages below `topics/`, `areas/`, and `people/`. Each page has `description` and `aliases` frontmatter and one Fact per body line: `- [stated|observed] content [YYYY-MM-DD]`. Ongoing projects share the optional index `areas/projects.md`, one line per project: name, brief, canonical Authority, and overall stage. Versions, releases, and recent progress are looked up live, not remembered.
+Core memory contains `profile.md`, `preferences.md`, and direct pages below `topics/` and `areas/`; everyone the user knows shares `topics/people.md`. Each page has `description` and `aliases` frontmatter and one Fact per body line: `- [stated|observed] content [YYYY-MM-DD]`. Ongoing projects share the optional index `areas/projects.md`, one line per project: name, brief, canonical Authority, and overall stage. Versions, releases, and recent progress are looked up live, not remembered.
 
 `keepygaga sync` renders one block and writes it into the global-rules file of every recorded host, replacing only that block. The block lists, in order, the Agent Contract, Profile, Preferences, and a Memory Index with one line per dynamic page, `path — description (aliases)`, under the absolute Memory Root and marked as data. Agents read a page only when its index entry matches the task. On macOS a per-user LaunchAgent runs `sync` when the Memory Root changes, with a five-minute fallback for in-place edits; elsewhere run `keepygaga sync` after editing.
 
@@ -99,7 +99,7 @@ Advanced deterministic host commands remain available as `keepygaga host setup|u
 
 - Every connected host already loads its global-rules file at session start and after compaction, so the block reaches every session, subagents included, with no MCP server or Hook.
 - Changes made during a session are visible from the next session.
-- The Memory Index is data inside global rules: entries stay short route labels, and the `people/` index is visible to any subagent that loads global rules.
+- The Memory Index is data inside global rules: entries stay short route labels, and the whole index, including `topics/people.md`, is visible to any subagent that loads global rules.
 - Application, Agent Contract, installer state, and memory schema versions evolve independently.
 
 Configuration-level tests prove projection, preservation, idempotency, and failure boundaries. A host is live-verified only after its real client loads the block.

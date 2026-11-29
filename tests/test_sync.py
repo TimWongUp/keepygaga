@@ -19,7 +19,7 @@ def _populate(root: Path) -> None:
         "- [observed] Prefers tea.",
     )
     write_page(
-        root, "people/ann.md", "- [stated] Friend.", description="Ann", aliases=("A",)
+        root, "areas/ann.md", "- [stated] Friend.", description="Ann", aliases=("A",)
     )
     write_page(
         root,
@@ -47,7 +47,7 @@ def test_block_renders_contract_home_pages_and_grouped_index(memory_root: Path) 
     assert [block.index(heading) for heading in order] == sorted(
         block.index(heading) for heading in order
     )
-    assert f"Memory lives in `{memory_root}`" in block
+    assert f"Edit `{memory_root}` with native file tools" in block
     assert "- Lives here.\n" in block
     assert "- [observed] Prefers tea.\n" in block
     assert (
@@ -55,9 +55,9 @@ def test_block_renders_contract_home_pages_and_grouped_index(memory_root: Path) 
         in block
     )
     index = block[block.index("## Memory Index") :]
-    assert (
-        index.index("### topics") < index.index("### areas") < index.index("### people")
-    )
+    assert index.index("### topics") < index.index("### areas")
+    assert "### people" not in index
+    assert "- areas/ann.md — Ann (A)\n" in index
     assert "- topics/tea.md — Tea (drinks)\n" in index
     assert "- areas/broken.md\n" in index
     assert rendering.size == sync.size_of(block)

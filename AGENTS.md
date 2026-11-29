@@ -21,7 +21,7 @@
 - Python `3.12+`；优先使用 repo `.venv/`。
 - 产品、发行包、Python 包、CLI、配置、环境变量、schema 与代码标识统一使用 Keepygaga / `keepygaga`。
 - 不提供 MCP Server 或 Hook；Agent 用原生文件工具直接读写 Memory Root。旧版 `keepygaga` MCP 注册与 Hook 只按所有权移除，不保留兼容入口。
-- 固定页只有 `profile.md` 与 `preferences.md`；动态页只允许 `topics/*.md`、`areas/*.md`、`people/*.md` 的直属 Markdown，文件名为小写 kebab-case。
+- 固定页只有 `profile.md` 与 `preferences.md`；动态页只允许 `topics/*.md`、`areas/*.md` 的直属 Markdown，文件名为小写 kebab-case；人物统一写入 `topics/people.md`，`people/` 下的 Markdown 不索引，由 `check` 报告为位置错误。
 - 规范 frontmatter 只有 `description`、`aliases`；正文只允许单行 `- [stated|observed] content [YYYY-MM-DD]` Fact，旧的无日期 Fact 继续兼容。旧页面的 `name`、`sources` 可读，`check` 报告为待规范化。
 - `contracts/core-memory-v2/` 是页面格式的版本化 consumer contract；页面格式变化必须同步 fixture，并由本仓测试裁决解析/渲染与 fixture 一致。
 - `keepygaga sync` 把托管块写入每个已记录宿主的全局规则入口，只替换块内内容，内容未变时不写文件。块内依次为 Agent Contract、Profile、Preferences 与 Memory Index。渲染后的块不超过 `[memory.limits] block_bytes`（默认 8192 UTF-8 字节）：超限先去 aliases，再去 description；仍超限时保留上一次合规的块并加一行提示，永不写入更大的块。

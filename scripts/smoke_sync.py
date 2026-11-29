@@ -87,9 +87,7 @@ def main() -> int:
             '"drinks"',
             "- [stated] Likes oolong.",
         )
-        (root / "people" / "broken.md").write_text(
-            "not frontmatter\n", encoding="utf-8"
-        )
+        (root / "areas" / "broken.md").write_text("not frontmatter\n", encoding="utf-8")
 
         first = sync.sync_hosts(config_path)
         assert first["status"] == "applied", first
@@ -98,7 +96,7 @@ def main() -> int:
         assert "## Agent Contract" in block and str(root) in block
         assert "Smoke user lives in a temporary directory" in block
         assert "- topics/tea.md — Tea preferences (drinks)" in block
-        assert "- people/broken.md\n" in block, "malformed page must still be indexed"
+        assert "- areas/broken.md\n" in block, "malformed page must still be indexed"
 
         again = sync.sync_hosts(config_path)
         assert again["status"] == "no_op", again

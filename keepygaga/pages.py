@@ -324,7 +324,7 @@ def check_memory(root: Path) -> dict[str, object]:
         pages[path] = [
             Issue(
                 "error",
-                "pages belong only directly under topics/, areas/, or people/ "
+                "pages belong only directly under topics/ or areas/ "
                 "with a lowercase kebab-case name",
             ).as_dict()
         ]
