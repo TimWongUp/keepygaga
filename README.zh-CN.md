@@ -22,7 +22,7 @@ Keepygaga 只保存少量、能跨任务长期发挥作用的信息：用户是�
 
 Keepygaga 不需要数据库、向量索引、MCP Server、Hook 或源码 checkout；Obsidian 是推荐的人类界面，不是运行依赖。
 
-核心记忆由 `profile.md`、`preferences.md` 以及 `topics/`、`areas/`、`people/` 的直属页面组成。每页 frontmatter 只有 `description` 与 `aliases`，正文每行一条 Fact：`- [stated|observed] content [YYYY-MM-DD]`。持续项目共用可选索引 `areas/projects.md`，每个项目一行：项目名、一句话简介、规范真源和整体阶段；版本、发布和近期进展现查，不进记忆。
+核心记忆由 `profile.md`、`preferences.md` 以及 `topics/`、`areas/` 的直属页面组成；用户认识的人统一写入 `topics/people.md`。每页 frontmatter 只有 `description` 与 `aliases`，正文每行一条 Fact：`- [stated|observed] content [YYYY-MM-DD]`。持续项目共用可选索引 `areas/projects.md`，每个项目一行：项目名、一句话简介、规范真源和整体阶段；版本、发布和近期进展现查，不进记忆。
 
 `keepygaga sync` 渲染一个托管块，写入每个已登记宿主的全局规则文件，只替换块内内容。块内依次为 Agent Contract、Profile、Preferences，以及 Memory Index：先给出 Memory Root 绝对路径并标明是数据，再按分区每页一行 `path — description (aliases)`。任务命中索引条目时 Agent 才读取该页。macOS 上由用户级 LaunchAgent 在 Memory Root 变化时运行 `sync`，并每五分钟兜底一次以覆盖原地改写；其他平台在编辑后手动运行 `keepygaga sync`。
 
@@ -99,7 +99,7 @@ Claude Code 生命周期命令遵循 `CLAUDE_CONFIG_DIR`；安装、状态检查
 
 - 所有接入宿主都会在会话开始和压缩后读取自己的全局规则文件，所以托管块无需 MCP 或 Hook 就能到达每个会话，包括子代理。
 - 会话中对记忆的修改从下一个会话起可见。
-- Memory Index 作为数据出现在全局规则里：条目保持为简短路由标签；加载全局规则的子代理也能看到 `people/` 索引。
+- Memory Index 作为数据出现在全局规则里：条目保持为简短路由标签；加载全局规则的子代理能看到整份索引，包括 `topics/people.md`。
 - 应用、Agent Contract、安装状态和记忆 schema 分别演进版本。
 
 配置级测试只证明投影、保留、幂等与失败边界；只有真实客户端加载了托管块，才能称为现场验证。

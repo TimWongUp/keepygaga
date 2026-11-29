@@ -107,6 +107,7 @@ def test_check_reports_admission_and_placement_without_changing_files(
     )
     write_page(memory_root, "topics/nested/deep.md", "- [stated] misplaced")
     write_page(memory_root, "topics/Upper.md", "- [stated] bad name")
+    write_page(memory_root, "people/ann.md", "- [stated] retired scope")
     (memory_root / ".obsidian").mkdir()
     (memory_root / ".obsidian" / "notes.md").write_text("ignored", encoding="utf-8")
     before = {
@@ -122,6 +123,8 @@ def test_check_reports_admission_and_placement_without_changing_files(
     assert "keep it within about 300" in _messages(report, "profile.md")[0]
     assert _messages(report, "topics/nested/deep.md")
     assert _messages(report, "topics/Upper.md")
+    assert _messages(report, "people/ann.md")
+    assert "people/ann.md" not in load_memory(memory_root).pages
     assert ".obsidian/notes.md" not in report["pages"]  # type: ignore[operator]
     after = {
         path: path.read_bytes() for path in memory_root.rglob("*") if path.is_file()
@@ -147,13 +150,13 @@ def test_check_is_clean_for_initialized_tree_and_legacy_only_warns(
 
 
 def test_load_memory_isolates_unreadable_page(memory_root: Path) -> None:
-    (memory_root / "people" / "bad.md").write_bytes(b"\xff\xfe")
-    write_page(memory_root, "people/good.md", "- [stated] fine", description="good")
+    (memory_root / "topics" / "bad.md").write_bytes(b"\xff\xfe")
+    write_page(memory_root, "topics/good.md", "- [stated] fine", description="good")
 
     snapshot = load_memory(memory_root)
 
-    assert snapshot.pages["people/good.md"].description == "good"
-    assert snapshot.pages["people/bad.md"].issues[0].severity == "error"
+    assert snapshot.pages["topics/good.md"].description == "good"
+    assert snapshot.pages["topics/bad.md"].issues[0].severity == "error"
 
 
 def test_initialize_memory_tree_is_idempotent_and_keeps_existing_pages(

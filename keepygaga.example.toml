@@ -1,6 +1,6 @@
 [memory]
 # Keep this private and outside the Keepygaga checkout or public directories.
-# It contains the fixed memory pages and topics/areas/people children.
+# It contains the fixed memory pages and topics/areas children.
 root = "/path/to/your/agents-memory"
 
 [memory.limits]
