@@ -15,7 +15,7 @@ The Contract had grown to ten rules, several of which restated ownership that ho
 - Dynamic pages live only directly under `topics/` and `areas/`. The `people/` scope is removed.
 - Everyone the user knows shares one page, `topics/people.md`. "People" remains a kind of fact Keepygaga holds; it is no longer a scope.
 - Markdown left under `people/` is not indexed. `keepygaga check` reports it as misplaced, like any other Markdown outside the allowed scopes, so the user can move it.
-- The Agent Contract is condensed to seven rules (contract version 11) without dropping any boundary: ownership, exclusions, the projects index, write convergence, and deletion authorization stay; wording that host global rules already carry is shortened.
+- The Agent Contract is condensed to seven rules (contract version 11) without dropping any boundary: trust order, exact routing, ownership, exclusions, the projects index format, declarative Facts, write convergence, and deletion authorization stay; wording that host global rules already carry is shortened.
 
 ## Consequences
 
