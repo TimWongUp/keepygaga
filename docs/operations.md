@@ -67,7 +67,7 @@ Doctor reports non-sensitive metadata only. `ok` means applicable checks passed,
 
 Apply the [application version policy](architecture.md#application-version-policy) before preparing a release or updating installed hosts:
 
-1. Compare all unreleased product changes with the latest published Release and confirm the reserved version has the required increment. Change only `APPLICATION_VERSION` for the application number and refresh `uv.lock` with `uv lock`; independently change a contract/schema version only when its own compatibility boundary changed.
+1. In the release PR, choose the version from all changes since the latest published Release. If the current value already matches that target, keep it. Otherwise update `APPLICATION_VERSION` and refresh `uv.lock` with `uv lock`. Change a contract or schema version only when its own compatibility boundary changes.
 2. Complete the relevant validation and PR review, then merge the release candidate through the normal branch workflow. A merge or a version edit does not publish anything.
 3. With explicit release authorization, create the matching tag on the verified commit and wait for the tag workflow to publish the canonical assets successfully. Never move an existing release tag or replace its assets with a different build. A correction to published product code needs a new version.
 4. Update daily-use hosts from that Release's wheel and matching `SHA256SUMS`, through the detected installation owner, then reconcile the requested hosts and verify their managed blocks. Report the installed Release version and any host reload still required.
