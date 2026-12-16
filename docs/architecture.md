@@ -80,7 +80,7 @@ Choose the next version from the latest published Release and the complete set o
 
 Minor increments reset patch to zero; major increments reset minor and patch to zero. The move to `1.0.0` is an explicit stable-contract release decision. Even before `1.0`, incompatible changes require migration/recovery guidance; the `0.x` prefix does not waive compatibility review. Packaged Agent Contract changes count as product changes, even though their source is Markdown. Commit types alone do not determine the increment.
 
-The first product-changing PR after a Release must reserve the next application version before merge. Further PRs in that unreleased cycle share the reserved version, raising it if their combined impact requires a higher increment; do not bump once per commit. A reserved number is not evidence of publication or an installable Release. Release authorization and the tag workflow remain separate from merging code.
+Set the application version when preparing a release. Ordinary product PRs do not reserve or increment it. Evaluate the combined impact of all changes since the last published Release. A version number alone does not prove publication. Merging code does not authorize publishing a Release.
 
 Each published application version identifies one tag commit and its canonical Release artifact set. Never retag a published version or install a changed rebuild under that same stable version as an update. Development source is identified by its commit and remains in the repository `.venv`; it must not replace the shared daily-use runtime. The current lifecycle planner accepts stable versions only: prerelease or local-version suffixes are not a supported installation path until that behavior is implemented and verified.
 
